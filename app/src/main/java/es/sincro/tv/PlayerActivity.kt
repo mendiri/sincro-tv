@@ -14,17 +14,21 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -53,15 +57,21 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
- * Reproductor IPTV + Radio sincronizada v2.0 (optimizado para Fire TV Stick 4K Max):
- * - Buffer configurable (DefaultLoadControl) y extractores MPEG-TS robustos.
- * - Auto Frame Rate 50 Hz / 60 Hz automático.
- * - 3 modos de audio: Solo radio / Radio + ambiente estadio / Solo tele.
- * - Cajón lateral interactivo (MENU o mantener OK): selector directo de canales, emisoras, buffer, AFR, stats y rotar VPN/Gluetun.
- * - Conectado al PlayerStateBus para control total desde el móvil (/mando).
+ * Reproductor IPTV + Radio sincronizada v2.3:
+ * - Controles cómodos en el mando Fire TV:
+ *   · OK: abre barra rápida interactiva (Canales, Pista multiaudio TV, Modo audio, Sincronizar, Emisora, Red/VPN).
+ *   · ←/→ o CH-/CH+: cambiar de canal al instante (cuando la barra está cerrada).
+ *   · ↑/↓: retardo de radio ±0,5 s (fino).
+ *   · ⏪/⏩: retardo de radio ±5 s (grueso).
+ *   · ▶❚❚: alternar Solo radio → Radio + estadio → Solo tele.
+ *   · ≡ (Menú): cajón lateral completo.
+ *   · Atrás: cierra barra/menú o sale al instante sin bloquear el Fire TV.
+ * - Selector real de pistas multiaudio (ExoPlayer TrackSelectionOverride) sin cortar la imagen.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : Activity(), PlayerStateBus.Controller {
@@ -80,6 +90,15 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private lateinit var radioBar: ProgressBar
     private lateinit var overlayNote: TextView
     private lateinit var overlayKeys: TextView
+    private lateinit var quickBarScroll: HorizontalScrollView
+    private lateinit var quickBar: LinearLayout
+    private lateinit var btnChannels: Button
+    private lateinit var btnAudioTrack: Button
+    private lateinit var btnAudioMix: Button
+    private lateinit var btnSync: Button
+    private lateinit var btnStation: Button
+    private lateinit var btnMore: Button
+
     private lateinit var statsView: TextView
     private lateinit var drawerScroll: ScrollView
     private lateinit var drawerContent: LinearLayout
@@ -98,14 +117,19 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private var attempts = 0
     private val errors = mutableListOf<String>()
 
-    // Tracking preciso de pausas/cortes (incluso con reconexión) para compensar la radio
     private var stallStartWallMs = 0L
     private var wasReady = false
     private var syncStart = 0L
     private var released = false
+    private var finishingFast = false
     private var pausedByLifecycle = false
+    private var afrApplied = false
+    private var quickBarActive = false
 
-    // Métricas técnicas en tiempo real
+    // Pistas de audio multiaudio detectadas en el stream actual
+    private var audioTracks: List<PlayerStateBus.AudioTrackInfo> = emptyList()
+
+    // Métricas técnicas
     private var vidW = 0
     private var vidH = 0
     private var vidFps = 0f
@@ -116,8 +140,6 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        // Libera el índice de canales de RAM para evitar pausas de GC durante el vídeo
         app.playlist.trimMemory()
 
         title = intent.getStringExtra("title").orEmpty()
@@ -134,8 +156,9 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         PlayerStateBus.controller = this
 
         showOverlay(
-            if (autoPicked && chans.size > 1) "Elegido automáticamente · ←/→ para ver los otros ${chans.size - 1} canales" else null,
+            if (autoPicked && chans.size > 1) "Elegido automáticamente · ←/→ otros ${chans.size - 1} canales · OK controles" else null,
             long = true,
+            interactive = false,
         )
 
         scope.launch {
@@ -147,7 +170,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 }
                 withContext(Dispatchers.IO) { runCatching { Net.prepare(app, forceCheck = false) } }
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             startVideo()
             applyAudioMix()
         }
@@ -171,7 +194,6 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
         root.addView(center, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
 
-        // Panel flotante de estadísticas técnicas (arriba a la derecha)
         statsView = text(13f, color = 0xFFF5F3F8.toInt(), mono = true).apply {
             setBackgroundResource(R.drawable.stats_bg)
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -185,7 +207,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             },
         )
 
-        // OSD inferior (estética Inicio)
+        // OSD inferior con barra rápida interactiva (al pulsar OK)
         overlayBox = vbox().apply {
             setBackgroundResource(R.drawable.overlay_bg)
             setPadding(dp(22), dp(14), dp(22), dp(14))
@@ -199,7 +221,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         chanRow.addView(overlayChan, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         chanRow.addView(overlayBadge.margins(l = dp(10)))
 
-        overlayRadio = text(15f, Ui.MUTED)
+        overlayRadio = text(14.5f, Ui.MUTED)
         radioBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressDrawable = GradientDrawable().apply {
@@ -207,6 +229,25 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 cornerRadius = dp(4).toFloat()
             }
         }
+
+        // Fila de controles rápidos enfocables con el D-Pad
+        quickBar = hbox().apply { setPadding(0, dp(10), 0, dp(2)) }
+        btnChannels = button("📺 Canales", compact = true) { showChannelsQuickDialog() }
+        btnAudioTrack = button("🗣 Pista TV", compact = true) { showAudioTrackDialog() }
+        btnAudioMix = button("🔊 Audio", compact = true) { cycleAudio(); updateQuickBarLabels(); resetOverlayTimer(true) }
+        btnSync = button("🎯 Sincronizar", compact = true) { syncTapInternal(); updateQuickBarLabels(); resetOverlayTimer(true) }
+        btnStation = button("📻 Emisora", compact = true) { showRadioStationDialog() }
+        btnMore = button("⚙ Red / Más", compact = true) { closeQuickBar(); toggleDrawer() }
+
+        listOf(btnChannels, btnAudioTrack, btnAudioMix, btnSync, btnStation, btnMore).forEach { b ->
+            quickBar.addView(b.margins(r = dp(8)))
+        }
+        quickBarScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(quickBar)
+        }
+
         overlayKeys = text(12.5f, Ui.MUTED).apply { setPadding(0, dp(8), 0, 0) }
 
         overlayBox.addView(overlayNote)
@@ -214,34 +255,35 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         overlayBox.addView(chanRow)
         overlayBox.addView(overlayRadio)
         overlayBox.addView(radioBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)).apply { setMargins(0, dp(5), 0, 0) })
+        overlayBox.addView(quickBarScroll, lp())
         overlayBox.addView(overlayKeys)
 
         root.addView(
             overlayBox,
-            FrameLayout.LayoutParams(dp(720), -2, Gravity.BOTTOM or Gravity.START).apply {
-                setMargins(dp(44), 0, dp(44), dp(28))
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, -2, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(dp(40), 0, dp(40), dp(26))
             },
         )
 
-        // Cajón lateral de controles (MENU o mantener OK)
+        // Cajón lateral de controles completos
         drawerContent = vbox().apply { setPadding(dp(20), dp(22), dp(20), dp(28)) }
         drawerScroll = ScrollView(this).apply {
             setBackgroundResource(R.drawable.drawer_bg)
             visibility = View.GONE
             addView(drawerContent)
         }
-        root.addView(drawerScroll, FrameLayout.LayoutParams(dp(400), -1, Gravity.END))
+        root.addView(drawerScroll, FrameLayout.LayoutParams(dp(420), -1, Gravity.END))
 
         setContentView(root)
     }
 
-    // ---------- Motor de vídeo ----------
+    // ---------- Motor de vídeo y detección multiaudio ----------
 
     private val loadTimeout = Runnable { fail("el canal no responde") }
 
     private val statsTicker = object : Runnable {
         override fun run() {
-            if (released) return
+            if (released || finishingFast) return
             if (prefs.showStats) {
                 statsView.visibility = View.VISIBLE
                 statsView.text = formatStatsText()
@@ -257,6 +299,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     private fun startVideo() {
         video?.release()
+        audioTracks = emptyList()
         val player = VideoConfig.buildExoPlayer(this, prefs.bufferProfile, app.playlist.userAgent)
         video = player
         playerView.player = player
@@ -264,23 +307,22 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
+                if (finishingFast) return
                 when (state) {
                     Player.STATE_READY -> {
                         ui.removeCallbacks(loadTimeout)
                         center.visibility = View.GONE
                         attempts = 0
-                        // Recordar extensión que funciona y asignación
                         val okUrl = candidates.getOrNull(current).orEmpty()
                         val ext = VideoConfig.detectExt(okUrl)
                         if (ext.isNotBlank()) prefs.preferredStreamExt = ext
                         sites.getOrNull(chIdx)?.takeIf { it.isNotBlank() }?.let { prefs.rememberIfEmpty(it, chans[chIdx]) }
 
-                        // Compensación automática de cortes (incluye reconexiones)
                         if (stallStartWallMs > 0L) {
                             val stalled = (SystemClock.elapsedRealtime() - stallStartWallMs) / 1000f
                             stallStartWallMs = 0L
                             if (stalled >= 0.6f && prefs.autoAdjust && prefs.audioMixMode != AudioMixMode.TV_ONLY) {
-                                changeDelay(stalled, "Corte de ${fmtSec(stalled)} s: radio reajustada automáticamente")
+                                changeDelay(stalled, "Corte de ${fmtSec(stalled)} s: radio reajustada")
                             }
                         }
                         wasReady = true
@@ -301,26 +343,43 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                for (g in tracks.groups) {
-                    if (!g.isSelected) continue
-                    for (i in 0 until g.length) {
-                        if (!g.isTrackSelected(i)) continue
-                        val f = g.getTrackFormat(i)
-                        if (f.sampleMimeType?.startsWith("video/") == true) {
+                val foundAudio = ArrayList<PlayerStateBus.AudioTrackInfo>()
+                var audioNumber = 0
+                for ((gIdx, g) in tracks.groups.withIndex()) {
+                    if (g.type == C.TRACK_TYPE_AUDIO) {
+                        for (tIdx in 0 until g.length) {
+                            if (!g.isTrackSupported(tIdx)) continue
+                            audioNumber++
+                            val f = g.getTrackFormat(tIdx)
+                            val sel = g.isTrackSelected(tIdx)
+                            foundAudio += PlayerStateBus.AudioTrackInfo(
+                                id = "$gIdx:$tIdx",
+                                label = formatAudioTrackLabel(audioNumber, f),
+                                selected = sel,
+                            )
+                            if (sel) audCodec = (f.sampleMimeType ?: "").removePrefix("audio/")
+                        }
+                    } else if (g.type == C.TRACK_TYPE_VIDEO && g.isSelected) {
+                        for (i in 0 until g.length) {
+                            if (!g.isTrackSelected(i)) continue
+                            val f = g.getTrackFormat(i)
                             if (f.frameRate != Format.NO_VALUE.toFloat() && f.frameRate > 1f) {
                                 vidFps = f.frameRate
-                                if (prefs.autoFrameRate) VideoConfig.applyAutoFrameRate(this@PlayerActivity, vidFps)
+                                if (prefs.autoFrameRate && VideoConfig.applyAutoFrameRate(this@PlayerActivity, vidFps) != null) {
+                                    afrApplied = true
+                                }
                             }
                             vidCodec = (f.sampleMimeType ?: "").removePrefix("video/")
                             if (f.bitrate > 0) vidBitrateKbps = f.bitrate / 1000
-                        } else if (f.sampleMimeType?.startsWith("audio/") == true) {
-                            audCodec = (f.sampleMimeType ?: "").removePrefix("audio/")
                         }
                     }
                 }
+                audioTracks = foundAudio
+                if (quickBarActive) updateQuickBarLabels()
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (finishingFast) return
                 val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                 fail(if (code != null) "HTTP $code" else error.errorCodeName.removePrefix("ERROR_CODE_").lowercase())
             }
@@ -329,6 +388,64 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         ui.removeCallbacks(statsTicker)
         ui.post(statsTicker)
         load()
+    }
+
+    private fun formatAudioTrackLabel(index: Int, f: Format): String {
+        val lang = when (f.language?.lowercase()?.take(3)) {
+            "es", "spa" -> "Español"
+            "en", "eng" -> "Inglés"
+            "ca", "cat" -> "Catalán"
+            "eu", "eus", "baq" -> "Euskera"
+            "gl", "glg" -> "Gallego"
+            "fr", "fra", "fre" -> "Francés"
+            "it", "ita" -> "Italiano"
+            "de", "deu", "ger" -> "Alemán"
+            "pt", "por" -> "Portugués"
+            "qaa", "mul" -> "Ambiente / V.O."
+            "und", null, "" -> "Pista $index"
+            else -> Locale(f.language!!).getDisplayLanguage(Locale("es")).replaceFirstChar { it.uppercase() }
+        }
+        val custom = f.label?.trim()?.takeIf { it.isNotBlank() && !it.equals(lang, true) }
+        val codec = (f.sampleMimeType ?: "").removePrefix("audio/").uppercase()
+            .replace("MP4A-LATM", "AAC").replace("MPEG-L2", "MP2").replace("EAC3", "E-AC3")
+        val ch = when (f.channelCount) {
+            1 -> "Mono"
+            2 -> "2.0"
+            6 -> "5.1"
+            8 -> "7.1"
+            else -> if (f.channelCount > 0) "${f.channelCount}ch" else ""
+        }
+        val tech = listOf(codec, ch).filter { it.isNotBlank() }.joinToString(" ")
+        val main = if (custom != null) "$lang · $custom" else if (lang.startsWith("Pista")) lang else "Pista $index · $lang"
+        return if (tech.isNotBlank()) "$main ($tech)" else main
+    }
+
+    private fun applyAudioTrackSelection(trackId: String) {
+        val p = video ?: return
+        val parts = trackId.split(':')
+        if (parts.size != 2) return
+        val gIdx = parts[0].toIntOrNull() ?: return
+        val tIdx = parts[1].toIntOrNull() ?: return
+        val groups = p.currentTracks.groups
+        if (gIdx !in groups.indices) return
+        val grp = groups[gIdx]
+        if (grp.type != C.TRACK_TYPE_AUDIO || tIdx !in 0 until grp.length) return
+
+        p.trackSelectionParameters = p.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(tIdx)))
+            .build()
+
+        // Si estaba en Solo radio (tele muteada), pasamos a Solo tele o Radio + estadio para oír el cambio
+        val lbl = audioTracks.firstOrNull { it.id == trackId }?.label ?: "Pista seleccionada"
+        if (prefs.audioMixMode == AudioMixMode.RADIO_ONLY) {
+            prefs.audioMixMode = AudioMixMode.TV_ONLY
+            applyAudioMix()
+            showOverlay("Audio TV: $lbl (cambiado a Solo tele)", long = true)
+        } else {
+            showOverlay("Audio TV: $lbl", long = false)
+        }
     }
 
     private fun load() {
@@ -343,22 +460,20 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         p.prepare()
         p.playWhenReady = true
         ui.removeCallbacks(loadTimeout)
-        // Timeout rápido (9 s) en el primer intento para failover ágil; 16 s en reconexión
         ui.postDelayed(loadTimeout, if (wasReady) 16_000L else 9_000L)
     }
 
     private fun fail(reason: String) {
-        if (released) return
+        if (released || finishingFast) return
         ui.removeCallbacks(loadTimeout)
         val p = video ?: return
         p.stop()
         if (wasReady) {
-            // Conservamos stallStartWallMs para ajustar la radio cuando vuelva la imagen!
             if (stallStartWallMs == 0L) stallStartWallMs = SystemClock.elapsedRealtime()
             wasReady = false
             center.visibility = View.VISIBLE
             center.text = "Corte de señal ($reason). Reconectando…"
-            ui.postDelayed({ if (!released) load() }, 1800)
+            ui.postDelayed({ if (!released && !finishingFast) load() }, 1800)
             return
         }
         errors += "${shortUrl(candidates[current])}: $reason"
@@ -370,16 +485,16 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
             current = 0; attempts = 0; stallStartWallMs = 0L
             showOverlay("«$bad» no responde. Saltando a «${chans[chIdx].name}»", long = true)
-            ui.postDelayed({ if (!released) load() }, 600)
+            ui.postDelayed({ if (!released && !finishingFast) load() }, 600)
             return
         }
         if (attempts >= candidates.size) {
             center.visibility = View.VISIBLE
             center.text = "No se puede abrir este canal.\n\n" + errors.takeLast(3).joinToString("\n") +
-                "\n\nPulsa MENU para cambiar de canal o rotar la VPN / Gluetun."
+                "\n\nPulsa OK o MENU para cambiar de canal o rotar la VPN / Gluetun."
             return
         }
-        ui.postDelayed({ if (!released) load() }, 500)
+        ui.postDelayed({ if (!released && !finishingFast) load() }, 500)
     }
 
     private fun shortUrl(u: String) =
@@ -412,24 +527,24 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private fun setDelayInternal(sec: Float, note: String? = null) {
         prefs.delay = sec.coerceIn(0f, DelayAudioProcessor.MAX_SEC - 5f)
         app.radio.setDelay(prefs.delay)
-        showOverlay(note)
+        showOverlay(note, interactive = quickBarActive)
     }
 
     private fun cycleAudio() {
         prefs.audioMixMode = prefs.audioMixMode.next()
         applyAudioMix()
-        showOverlay("Audio: ${prefs.audioMixMode.label}")
+        showOverlay("Audio: ${prefs.audioMixMode.label}", interactive = quickBarActive)
     }
 
     private fun syncTapInternal() {
         if (prefs.audioMixMode == AudioMixMode.TV_ONLY) {
-            showOverlay("Activa la radio primero (▶❚❚)")
+            showOverlay("Activa la radio primero (▶❚❚)", interactive = quickBarActive)
             return
         }
         val now = SystemClock.elapsedRealtime()
         if (syncStart == 0L || now - syncStart > 90_000) {
             syncStart = now
-            showOverlay("Sincronizando: pulsa OK otra vez cuando lo VEAS en la tele", long = true)
+            showOverlay("Sincronizando: pulsa «Sincronizar» (u OK) otra vez cuando lo VEAS en la tele", long = true, interactive = quickBarActive)
         } else {
             val d = (now - syncStart) / 1000f
             syncStart = 0
@@ -444,21 +559,74 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         chIdx = target
         candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
         current = 0; attempts = 0; wasReady = false; stallStartWallMs = 0L
+        audioTracks = emptyList()
         errors.clear()
         video?.stop()
         load()
-        showOverlay()
+        showOverlay(interactive = false)
+    }
+
+    // ---------- Diálogos rápidos de la barra inferior ----------
+
+    private fun showChannelsQuickDialog() {
+        closeQuickBar()
+        if (chans.size <= 1) {
+            showOverlay("Este evento solo tiene un canal asignado")
+            return
+        }
+        val labels = chans.mapIndexed { idx, ch ->
+            val mark = if (idx == chIdx) "▶ " else "   "
+            val q = ch.qualityBadge()?.let { " [$it]" } ?: ""
+            val site = siteNames.getOrNull(idx)?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+            "$mark${ch.name}$q$site"
+        }.toTypedArray()
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Canales del evento (${chans.size})")
+            .setItems(labels) { _, i -> switchToChannel(i) }
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun showAudioTrackDialog() {
+        closeQuickBar()
+        if (audioTracks.isEmpty()) {
+            showOverlay("Este canal solo ofrece 1 pista de audio (o aún está cargando)")
+            return
+        }
+        val labels = audioTracks.map { (if (it.selected) "✓ " else "   ") + it.label }.toTypedArray()
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Pista de audio de la emisión (${audioTracks.size})")
+            .setItems(labels) { _, i -> applyAudioTrackSelection(audioTracks[i].id) }
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun showRadioStationDialog() {
+        closeQuickBar()
+        val presets = RadioPreset.BUILTIN
+        val labels = presets.map { (if (prefs.radioUrl == it.url) "✓ " else "   ") + it.name }.toTypedArray()
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Emisora de radio")
+            .setItems(labels) { _, i -> switchRadio(presets[i].name, presets[i].url) }
+            .setNegativeButton("Cerrar", null)
+            .show()
     }
 
     // ---------- Cajón lateral de controles ----------
 
     private fun isDrawerOpen() = drawerScroll.visibility == View.VISIBLE
 
+    private fun closeQuickBar() {
+        quickBarActive = false
+        quickBarScroll.visibility = View.GONE
+    }
+
     private fun toggleDrawer() {
         if (isDrawerOpen()) {
             drawerScroll.visibility = View.GONE
-            showOverlay()
+            showOverlay(interactive = false)
         } else {
+            closeQuickBar()
             rebuildDrawer()
             drawerScroll.visibility = View.VISIBLE
             overlayBox.visibility = View.GONE
@@ -496,7 +664,18 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             }
         }
 
-        section("Audio")
+        if (audioTracks.isNotEmpty()) {
+            section("Pista de audio de la emisión (${audioTracks.size})")
+            audioTracks.forEach { tr ->
+                val mark = if (tr.selected) "✓ " else "   "
+                item("$mark${tr.label}") {
+                    drawerScroll.visibility = View.GONE
+                    applyAudioTrackSelection(tr.id)
+                }
+            }
+        }
+
+        section("Modo de sonido")
         for (m in AudioMixMode.values()) {
             val mark = if (prefs.audioMixMode == m) "✓ " else "   "
             item("$mark${m.label}") {
@@ -575,7 +754,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 prefs.networkMode = NetworkMode.AUTO
                 Net.prepare(app, forceCheck = true)
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             showOverlay(err ?: "Conectado por ${Net.activeRouteLabel(app)}", long = true)
             reloadVideoForNewNetwork()
         }
@@ -589,17 +768,14 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         showOverlay("Cargando países de Proton VPN…", long = true)
         scope.launch {
             val res = withContext(Dispatchers.IO) { runCatching { ProtonCatalog.load(filesDir) } }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             res.onFailure { showOverlay("Error catálogo Proton: ${it.message}", long = true) }
                 .onSuccess { servers ->
                     val countries = ProtonCatalog.countries(servers)
                     val labels = countries.map { "${it.labelEs} (${it.count})" }.toTypedArray()
                     AlertDialog.Builder(this@PlayerActivity, Ui.DIALOG)
                         .setTitle("Proton VPN · Elige país")
-                        .setItems(labels) { _, i ->
-                            val c = countries[i]
-                            connectFastestInCountryLive(servers, c)
-                        }
+                        .setItems(labels) { _, i -> connectFastestInCountryLive(servers, countries[i]) }
                         .setNegativeButton("Cancelar", null)
                         .show()
                 }
@@ -618,7 +794,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 if (err != null) "Error VPN: $err" to false
                 else ("Conectado a ${srv.fullLabel}" + if (ms > 0) " ($ms ms)" else "") to true
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             showOverlay(res.first, long = true)
             if (res.second) reloadVideoForNewNetwork()
         }
@@ -632,7 +808,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 prefs.networkMode = NetworkMode.WIREGUARD
                 Net.prepare(app, forceCheck = true)
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             if (err == null) {
                 showOverlay("Conectado a ${srv.fullLabel}", long = true)
                 reloadVideoForNewNetwork()
@@ -650,7 +826,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 Net.prepare(app, forceCheck = true)
                 r
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             if (st.controlReachable && st.vpnRunning) {
                 showOverlay("Gluetun reconectado: ${st.summary()}", long = true)
                 reloadVideoForNewNetwork()
@@ -668,7 +844,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 prefs.networkMode = NetworkMode.WIREGUARD
                 Net.prepare(app, forceCheck = true)
             }
-            if (released) return@launch
+            if (released || finishingFast) return@launch
             if (err == null) {
                 showOverlay("Conectado a ${profile.name}", long = true)
                 reloadVideoForNewNetwork()
@@ -678,35 +854,120 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
     }
 
+    // ---------- Salida instantánea al pulsar Atrás ----------
+
+    private fun finishFast() {
+        if (finishingFast) return
+        finishingFast = true
+        PlayerStateBus.lastExitRealtimeMs = SystemClock.elapsedRealtime()
+        if (PlayerStateBus.controller === this) PlayerStateBus.controller = null
+        ui.removeCallbacksAndMessages(null)
+        scope.cancel()
+        // Silencia y detiene al instante sin bloquear el hilo principal esperando al socket HTTP del proxy
+        app.radio.setVolume(0f)
+        video?.volume = 0f
+        video?.playWhenReady = false
+        playerView.player = null
+        thread(name = "iptv-cancel-exit") {
+            runCatching { Net.iptvStreamClient().dispatcher.cancelAll() }
+        }
+        if (afrApplied) {
+            VideoConfig.resetFrameRate(this)
+            afrApplied = false
+        }
+        finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+    }
+
     // ---------- Mando Fire TV ----------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK && isDrawerOpen()) {
-            toggleDrawer()
+        if (finishingFast) return true
+        val down = event.action == KeyEvent.ACTION_DOWN
+
+        // 1. Botón ATRÁS: cierra cajón → cierra barra rápida → sale al instante
+        if (down && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            when {
+                isDrawerOpen() -> toggleDrawer()
+                quickBarActive -> {
+                    closeQuickBar()
+                    overlayBox.visibility = View.GONE
+                }
+                else -> finishFast()
+            }
             return true
         }
+
+        // 2. Con el cajón lateral abierto: navegación normal del D-Pad
         if (isDrawerOpen()) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (down && event.keyCode == KeyEvent.KEYCODE_MENU) {
                 toggleDrawer()
                 return true
             }
             return super.dispatchKeyEvent(event)
         }
-        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+
+        // 3. Con la barra rápida abierta (tras pulsar OK):
+        //    ←/→ navegan entre los botones; ↑/↓ ajustan retardo; ⏪/⏩ ±5s; MENU abre cajón; OK pulsa el botón enfocado!
+        if (quickBarActive) {
+            if (!down) return super.dispatchKeyEvent(event)
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(0.5f)
+                    resetOverlayTimer(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-0.5f)
+                    resetOverlayTimer(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f)
+                    resetOverlayTimer(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f)
+                    resetOverlayTimer(true)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    if (event.repeatCount == 0) { cycleAudio(); updateQuickBarLabels(); resetOverlayTimer(true) }
+                    return true
+                }
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> {
+                    if (event.repeatCount == 0) toggleDrawer()
+                    return true
+                }
+                else -> {
+                    resetOverlayTimer(true)
+                    return super.dispatchKeyEvent(event)
+                }
+            }
+        }
+
+        // 4. Viendo el vídeo limpio (sin barras abiertas): atajos directos de 1 pulsación
+        if (!down) return super.dispatchKeyEvent(event)
         when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
-                if (chans.size < 2) showOverlay("Este partido solo tiene un canal") else switchToChannel(chIdx - 1)
+                if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx - 1)
             }
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
-                if (chans.size < 2) showOverlay("Este partido solo tiene un canal") else switchToChannel(chIdx + 1)
+                if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx + 1)
             }
             KeyEvent.KEYCODE_DPAD_UP -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(0.5f) else showOverlay()
             KeyEvent.KEYCODE_DPAD_DOWN -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-0.5f) else showOverlay()
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f) else showOverlay()
-            KeyEvent.KEYCODE_MEDIA_REWIND -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f) else showOverlay()
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f) else showAudioTrackDialog()
+            KeyEvent.KEYCODE_MEDIA_REWIND -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f) else showAudioTrackDialog()
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                if (event.repeatCount == 0) syncTapInternal()
-                else if (event.repeatCount == 5) toggleDrawer() // pulsación larga abre el cajón
+                if (event.repeatCount == 0) {
+                    if (syncStart != 0L) syncTapInternal()
+                    else showOverlay(interactive = true)
+                } else if (event.repeatCount == 5) {
+                    toggleDrawer()
+                }
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE ->
                 if (event.repeatCount == 0) cycleAudio()
@@ -716,9 +977,29 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         return true
     }
 
-    // ---------- OSD y estadísticas ----------
+    // ---------- OSD y barra rápida ----------
 
-    private val hideOverlay = Runnable { overlayBox.visibility = View.GONE }
+    private val hideOverlay = Runnable {
+        closeQuickBar()
+        overlayBox.visibility = View.GONE
+    }
+
+    private fun resetOverlayTimer(long: Boolean) {
+        ui.removeCallbacks(hideOverlay)
+        ui.postDelayed(hideOverlay, if (long) 9000L else 4200L)
+    }
+
+    private fun updateQuickBarLabels() {
+        btnChannels.text = "📺 Canales (${chIdx + 1}/${chans.size})"
+        val selIdx = audioTracks.indexOfFirst { it.selected }
+        btnAudioTrack.text = if (audioTracks.size > 1) {
+            "🗣 Pista TV (${if (selIdx >= 0) selIdx + 1 else 1}/${audioTracks.size})"
+        } else {
+            "🗣 Pista TV"
+        }
+        btnAudioMix.text = "🔊 ${prefs.audioMixMode.label}"
+        btnSync.text = if (syncStart != 0L) "🎯 ¡AHORA! (2º toque)" else "🎯 Sincronizar"
+    }
 
     private fun refreshRadioBar() {
         val saved = app.radio.historySeconds()
@@ -727,8 +1008,8 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         radioBar.progress = pct
     }
 
-    private fun showOverlay(note: String? = null, long: Boolean = false) {
-        if (isDrawerOpen()) return
+    private fun showOverlay(note: String? = null, long: Boolean = false, interactive: Boolean = false) {
+        if (isDrawerOpen() || finishingFast) return
         if (note != null) {
             overlayNote.text = note
             overlayNote.visibility = View.VISIBLE
@@ -758,14 +1039,27 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             radioBar.visibility = View.VISIBLE
             refreshRadioBar()
         } else {
-            overlayRadio.text = "📺 Sonido de la tele  ·  ${Net.activeRouteLabel(app)}"
+            val trLbl = audioTracks.firstOrNull { it.selected }?.label?.let { " · $it" } ?: ""
+            overlayRadio.text = "📺 Sonido de la tele$trLbl  ·  ${Net.activeRouteLabel(app)}"
             radioBar.visibility = View.GONE
         }
-        overlayKeys.text = "←/→ canal   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   OK×2 sincro   ▶❚❚ audio   ≡ menú/VPN"
+
+        if (interactive) {
+            val wasActive = quickBarActive
+            quickBarActive = true
+            quickBarScroll.visibility = View.VISIBLE
+            updateQuickBarLabels()
+            overlayKeys.text = "←/→ elegir botón   OK pulsar   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   Atrás ocultar"
+            if (!wasActive) {
+                quickBar.post { btnChannels.requestFocus() }
+            }
+        } else {
+            closeQuickBar()
+            overlayKeys.text = "OK controles/pistas   ←/→ cambiar canal   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   ▶❚❚ audio   ≡ menú"
+        }
 
         overlayBox.visibility = View.VISIBLE
-        ui.removeCallbacks(hideOverlay)
-        ui.postDelayed(hideOverlay, if (long) 8000 else 4500)
+        resetOverlayTimer(long || interactive)
     }
 
     private fun formatStatsText(): String {
@@ -777,21 +1071,22 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         val br = if (vidBitrateKbps > 0) "${vidBitrateKbps} kbps" else "—"
         return buildString {
             appendLine("$res · $fps → $hzStr  (AFR ${if (prefs.autoFrameRate) "ON" else "OFF"})")
-            appendLine("Códecs: ${vidCodec.ifBlank { "—" }} / ${audCodec.ifBlank { "—" }} · $br")
+            appendLine("Códecs: ${vidCodec.ifBlank { "—" }} / ${audCodec.ifBlank { "—" }} (${audioTracks.size} pistas) · $br")
             appendLine("Buffer: ${fmtSec(bufSec)} s (${prefs.bufferProfile.id}) · Radio hist: ${fmtSec(app.radio.historySeconds())} s")
             append("Red: ${Net.activeRouteLabel(app)}")
         }
     }
 
-    // ---------- Implementación de PlayerStateBus.Controller (control desde el móvil) ----------
+    // ---------- Implementación de PlayerStateBus.Controller ----------
 
     override fun currentSnapshot(): PlayerStateBus.Snapshot {
         val bufSec = video?.let { ((it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) / 1000f) } ?: 0f
         return PlayerStateBus.Snapshot(
-            playing = !released,
+            playing = !released && !finishingFast,
             title = title,
             channels = chans,
             channelIndex = chIdx,
+            audioTracks = audioTracks,
             radioName = prefs.radioName,
             radioUrl = prefs.radioUrl,
             radioStatus = app.radio.status,
@@ -825,6 +1120,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         showOverlay("Audio: ${mode.label}")
     }
     override fun selectChannel(index: Int) = runOnUiThread { switchToChannel(index) }
+    override fun selectAudioTrack(trackId: String) = runOnUiThread { applyAudioTrackSelection(trackId) }
     override fun switchRadio(name: String, url: String) = runOnUiThread {
         prefs.radioName = name
         prefs.radioUrl = url
@@ -841,8 +1137,12 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     }
     override fun toggleAfr() = runOnUiThread {
         prefs.autoFrameRate = !prefs.autoFrameRate
-        if (prefs.autoFrameRate && vidFps > 1f) VideoConfig.applyAutoFrameRate(this, vidFps)
-        else VideoConfig.resetFrameRate(this)
+        if (prefs.autoFrameRate && vidFps > 1f) {
+            if (VideoConfig.applyAutoFrameRate(this, vidFps) != null) afrApplied = true
+        } else if (afrApplied) {
+            VideoConfig.resetFrameRate(this)
+            afrApplied = false
+        }
         showOverlay("Auto Frame Rate: ${if (prefs.autoFrameRate) "activado" else "desactivado"}")
     }
     override fun toggleStats() = runOnUiThread {
@@ -850,7 +1150,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         statsView.visibility = if (prefs.showStats) View.VISIBLE else View.GONE
     }
     override fun reloadVideoForNewNetwork() = runOnUiThread {
-        if (released) return@runOnUiThread
+        if (released || finishingFast) return@runOnUiThread
         wasReady = false
         attempts = 0
         current = 0
@@ -861,7 +1161,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     override fun onStart() {
         super.onStart()
-        if (pausedByLifecycle && !released) {
+        if (pausedByLifecycle && !released && !finishingFast) {
             pausedByLifecycle = false
             video?.playWhenReady = true
             applyAudioMix()
@@ -870,13 +1170,13 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     override fun onStop() {
         super.onStop()
-        if (!isFinishing) {
-            // Pausa limpia ante avisos temporales del sistema sin cerrar el partido
+        if (!isFinishing && !finishingFast) {
             pausedByLifecycle = true
             video?.playWhenReady = false
             app.radio.setVolume(0f)
         } else {
-            releaseAll()
+            // Ya estamos cerrando: paramos reproducción aquí y liberamos en onDestroy para no frenar la transición
+            video?.stop()
         }
     }
 
@@ -886,11 +1186,14 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         if (PlayerStateBus.controller === this) PlayerStateBus.controller = null
         ui.removeCallbacksAndMessages(null)
         scope.cancel()
-        VideoConfig.resetFrameRate(this)
+        if (afrApplied) {
+            VideoConfig.resetFrameRate(this)
+            afrApplied = false
+        }
         playerView.player = null
         video?.release()
         video = null
-        app.radio.setVolume(0f) // sigue grabando en silencio para el próximo canal
+        app.radio.setVolume(0f)
     }
 
     override fun onDestroy() {

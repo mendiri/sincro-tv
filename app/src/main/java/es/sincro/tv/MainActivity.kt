@@ -6,7 +6,9 @@ import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -27,12 +29,14 @@ import es.sincro.tv.data.Follow
 import es.sincro.tv.data.GuideCache
 import es.sincro.tv.data.LiveGuide
 import es.sincro.tv.data.Match
+import es.sincro.tv.data.Names
 import es.sincro.tv.data.Schedule
 import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
+import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.ui.QrCode
 import es.sincro.tv.ui.Ui
 import es.sincro.tv.ui.Ui.background
@@ -78,6 +82,8 @@ class MainActivity : Activity() {
     private var lastPlaylist: Result<Any>? = null
     private var pendingUpdate: Updater.Release? = null
     private var searching = false
+    private var lastBackPressMs = 0L
+    private var lastMappingCount = -1
 
     private fun filterLabel() = if (app.prefs.onlyTeams) "★ Lo que sigo" else "☰ Todo"
 
@@ -669,42 +675,69 @@ class MainActivity : Activity() {
 
     // ---------- Selección de candidatos y apertura del reproductor ----------
 
-    private class Cand(val site: String, val siteName: String, val ch: Channel, val score: Double)
+    private class Cand(val site: String, val siteName: String, val ch: Channel, val score: Double, val spanish: Boolean)
+
+    private fun isSpanishCandidate(siteRef: String, siteName: String, ch: Channel?, countries: Map<String, String?>): Boolean {
+        val stCountry = countries[siteRef] ?: Countries.ofStationName(siteName)
+        if (stCountry == "16") return true
+        if (ch != null && Countries.channelIs(ch.name, ch.group, "16") == true) return true
+        return false
+    }
 
     private fun candidatesFor(m: Match): List<Cand> {
+        val countries = Stations.countryIndex(filesDir)
         val out = ArrayList<Cand>()
-        val unmapped = ArrayList<Pair<Int, String>>()
+        val unmapped = ArrayList<Triple<Int, String, Boolean>>()
 
         // 1. Ruta ultrarrápida: recoge primero los canales ya asignados SIN cargar el índice de 54.000 canales
         for ((i, name) in m.channels.withIndex()) {
             val ref = m.refs[i]
             val mapped = app.prefs.mappings(ref)
+            val stEs = (countries[ref] ?: Countries.ofStationName(name)) == "16"
             if (mapped.isNotEmpty()) {
-                mapped.forEach { out += Cand(ref, name, it, 10.0) }
+                mapped.forEach { ch ->
+                    val es = stEs || Countries.channelIs(ch.name, ch.group, "16") == true
+                    out += Cand(ref, name, ch, 10.0, es)
+                }
             } else {
-                unmapped += i to name
+                unmapped += Triple(i, name, stEs)
             }
         }
-        // Si ya tenemos canales asignados listos, arrancamos al instante (hasta 30 variantes para no saturar el Intent)
         if (out.isNotEmpty()) {
-            return out.distinctBy { it.ch.url }.take(30)
+            // Siempre primero las emisiones españolas (manteniendo su mejor calidad), luego el resto
+            return out.distinctBy { it.ch.url }
+                .sortedWith(
+                    compareByDescending<Cand> { it.spanish }
+                        .thenByDescending { Names.quality(it.ch.name, it.ch.group) },
+                )
+                .take(30)
         }
 
-        // 2. Sin asignaciones previas: busca en el índice automático (limitado a 12 emisoras para evitar bloqueos en eventos con 40+ canales)
+        // 2. Sin asignaciones previas: busca primero en los canales españoles de la guía y luego el resto
         if (unmapped.isEmpty()) return emptyList()
         val idx = app.playlist.index()
-        val countries = Stations.countryIndex(filesDir)
-        for ((i, name) in unmapped.take(12)) {
+        val orderedUnmapped = unmapped.sortedByDescending { it.third }.take(12)
+        for ((i, name, _) in orderedUnmapped) {
             val ref = m.refs[i]
             val country = countries[ref] ?: Countries.ofStationName(name)
             val clear = AutoAssign.clearMatches(idx, name, country)
             if (clear.isNotEmpty()) {
-                clear.take(6).forEach { out += Cand(ref, name, it, 9.0) }
+                clear.take(6).forEach { ch ->
+                    out += Cand(ref, name, ch, 9.0, isSpanishCandidate(ref, name, ch, countries))
+                }
                 continue
             }
-            idx.rank(name, 1, countryId = country).firstOrNull()?.let { (ch, sc) -> out += Cand(ref, name, ch, sc) }
+            idx.rank(name, 1, countryId = country).firstOrNull()?.let { (ch, sc) ->
+                out += Cand(ref, name, ch, sc, isSpanishCandidate(ref, name, ch, countries))
+            }
         }
-        return out.distinctBy { it.ch.url }.sortedByDescending { it.score }.take(30)
+        return out.distinctBy { it.ch.url }
+            .sortedWith(
+                compareByDescending<Cand> { it.spanish }
+                    .thenByDescending { it.score }
+                    .thenByDescending { Names.quality(it.ch.name, it.ch.group) },
+            )
+            .take(30)
     }
 
     private fun onMatch(m: Match, forceChoose: Boolean) {
@@ -778,7 +811,31 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         updateNetButtonLabel()
-        if (lastAll.isNotEmpty()) showMatches(lastAll)
+        // Evita reconstruir toda la lista al volver de un partido si no cambiaron las asignaciones (vuelta instantánea)
+        val mc = app.prefs.mappingCount()
+        if (lastAll.isNotEmpty() && lastMappingCount != mc) {
+            lastMappingCount = mc
+            showMatches(lastAll)
+        } else if (lastMappingCount < 0) {
+            lastMappingCount = mc
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            val now = SystemClock.elapsedRealtime()
+            // Absorbe pulsaciones de Atrás de rebote justo al salir de un partido
+            if (now - PlayerStateBus.lastExitRealtimeMs < 1500L) {
+                return true
+            }
+            // Doble Atrás para evitar salir accidentalmente de la app
+            if (now - lastBackPressMs > 2200L) {
+                lastBackPressMs = now
+                Toast.makeText(this, "Pulsa Atrás otra vez para salir de Sincro TV", Toast.LENGTH_SHORT).show()
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onDestroy() {
@@ -911,7 +968,13 @@ class MainActivity : Activity() {
                         h.mappedBadge.visibility = View.GONE
                     }
                     val refs = m.refs
-                    val chans = m.channels.withIndex().joinToString(", ") { (i, s) ->
+                    val countries = Stations.countryIndex(filesDir)
+                    // En la tarjeta del partido muestra primero los canales españoles
+                    val orderedChans = m.channels.indices.sortedByDescending { i ->
+                        (countries[refs[i]] ?: Countries.ofStationName(m.channels[i])) == "16"
+                    }
+                    val chans = orderedChans.joinToString(", ") { i ->
+                        val s = m.channels[i]
                         if (app.prefs.hasMapping(refs[i])) "✓ $s" else s
                     }
                     val shown = if (m.channels.size > 6) chans.split(", ").take(6).joinToString(", ") + " y ${m.channels.size - 6} más" else chans

@@ -47,6 +47,11 @@
     </div>
   </div>
 
+  <div class="card" id="trCard" style="display:none">
+    <b>🗣 Pista de audio de la emisión (Multiaudio)</b>
+    <div id="audioTracks" class="row"></div>
+  </div>
+
   <div class="card">
     <b>Emisora rápida</b>
     <div class="row" id="presets"></div>
@@ -161,6 +166,15 @@ function paint(s) {
   $('afrBtn').classList.toggle('on', !!s.afr);
   $('afrBtn').textContent = 'AFR 50/60 Hz: ' + (s.afr ? 'ON' : 'OFF');
   $('statsBtn').classList.toggle('on', !!s.showStats);
+
+  if (s.audioTracks && s.audioTracks.length > 0) {
+    $('trCard').style.display = '';
+    $('audioTracks').innerHTML = s.audioTracks.map(t =>
+      '<button class="' + (t.selected ? 'on' : '') + '" onclick="cmd(\'audioTrack\',{id:' + JSON.stringify(t.id) + '})">' + esc(t.label) + '</button>'
+    ).join('');
+  } else {
+    $('trCard').style.display = 'none';
+  }
 
   if (s.presets) {
     $('presets').innerHTML = s.presets.map(p =>

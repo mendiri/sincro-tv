@@ -113,14 +113,15 @@ object VideoConfig {
 
         val err = minOf(abs(best.refreshRate - videoFps), abs(best.refreshRate - videoFps * 2f))
         if (err > 1.2f) return null
-        if (best.modeId == cur.modeId) return cur.refreshRate
+        if (best.modeId == cur.modeId) return null
 
         val lp = activity.window.attributes
         if (lp.preferredDisplayModeId != best.modeId) {
             lp.preferredDisplayModeId = best.modeId
             activity.window.attributes = lp
+            return best.refreshRate
         }
-        return best.refreshRate
+        return null
     }
 
     fun resetFrameRate(activity: Activity) {

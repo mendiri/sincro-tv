@@ -8,9 +8,19 @@ import org.json.JSONObject
 
 /**
  * Bus de estado y control en directo entre [PlayerActivity] y el servidor web móvil (/mando).
- * Permite ajustar el retardo, sincronizar, cambiar de emisora, cambiar de canal o rotar VPN desde el móvil.
  */
 object PlayerStateBus {
+    data class AudioTrackInfo(
+        val id: String,          // "groupIdx:trackIdx"
+        val label: String,       // "Español · AC3 5.1"
+        val selected: Boolean,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("id", id)
+            .put("label", label)
+            .put("selected", selected)
+    }
+
     data class Stats(
         val width: Int = 0,
         val height: Int = 0,
@@ -39,6 +49,7 @@ object PlayerStateBus {
         val title: String = "",
         val channels: List<Channel> = emptyList(),
         val channelIndex: Int = 0,
+        val audioTracks: List<AudioTrackInfo> = emptyList(),
         val radioName: String = "",
         val radioUrl: String = "",
         val radioStatus: String = "parada",
@@ -62,11 +73,14 @@ object PlayerStateBus {
                         .put("q", c.qualityBadge() ?: ""),
                 )
             }
+            val trArr = JSONArray()
+            audioTracks.forEach { trArr.put(it.toJson()) }
             return JSONObject()
                 .put("playing", playing)
                 .put("title", title)
                 .put("channelIndex", channelIndex)
                 .put("channels", chArr)
+                .put("audioTracks", trArr)
                 .put("radioName", radioName)
                 .put("radioUrl", radioUrl)
                 .put("radioStatus", radioStatus)
@@ -89,6 +103,7 @@ object PlayerStateBus {
         fun syncTap()
         fun setAudioMix(mode: AudioMixMode)
         fun selectChannel(index: Int)
+        fun selectAudioTrack(trackId: String)
         fun switchRadio(name: String, url: String)
         fun setBufferProfile(profile: BufferProfile)
         fun toggleAfr()
@@ -97,6 +112,8 @@ object PlayerStateBus {
     }
 
     @Volatile var controller: Controller? = null
+    /** Marca de tiempo al salir del reproductor, para absorber dobles pulsaciones de Atrás en MainActivity. */
+    @Volatile var lastExitRealtimeMs: Long = 0L
 
     fun snapshot(): Snapshot = controller?.currentSnapshot() ?: Snapshot(playing = false)
 }

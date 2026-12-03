@@ -363,6 +363,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 if (ctrl != null) ctrl.setAudioMix(m) else app.prefs.audioMixMode = m
             }
             "channel" -> ctrl?.selectChannel(o.optInt("index", 0))
+            "audioTrack" -> ctrl?.selectAudioTrack(o.optString("id"))
             "radio" -> {
                 val name = o.optString("name")
                 val url = o.optString("url")
