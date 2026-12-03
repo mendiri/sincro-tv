@@ -126,6 +126,10 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private var afrApplied = false
     private var quickBarActive = false
 
+    // Doble toque en ⏪ / ⏩: 1 toque = ±0,5 s; 2 toques rápidos (<420 ms) = ±5,0 s exactos (+4,5 s extra)
+    private var lastSeekKeyCode = 0
+    private var lastSeekTapMs = 0L
+
     // Pistas de audio multiaudio detectadas en el stream actual
     private var audioTracks: List<PlayerStateBus.AudioTrackInfo> = emptyList()
 
@@ -156,7 +160,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         PlayerStateBus.controller = this
 
         showOverlay(
-            if (autoPicked && chans.size > 1) "Elegido automáticamente · ←/→ otros ${chans.size - 1} canales · OK controles" else null,
+            if (autoPicked && chans.size > 1) "Elegido automáticamente · ↑/↓ otros ${chans.size - 1} canales · → lista · ← multiaudio" else null,
             long = true,
             interactive = false,
         )
@@ -880,6 +884,31 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         overridePendingTransition(0, 0)
     }
 
+    /** ⏪ / ⏩: 1 toque = ±0,5 s; 2 toques rápidos (<420 ms) = ±5,0 s exactos. */
+    private fun handleRadioSeekKey(keyCode: Int, repeatCount: Int) {
+        if (prefs.audioMixMode == AudioMixMode.TV_ONLY) {
+            showOverlay("Sonido de la tele activo · pulsa ▶❚❚ para activar la radio", interactive = quickBarActive)
+            return
+        }
+        val sign = if (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) 1f else -1f
+        if (repeatCount > 0) {
+            lastSeekKeyCode = 0
+            changeDelay(sign * 0.5f)
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastSeekKeyCode == keyCode && now - lastSeekTapMs <= 420L) {
+            // Ya sumamos 0,5 s en el 1er toque: sumamos 4,5 s más para un salto exacto de ±5,0 s
+            lastSeekKeyCode = 0
+            lastSeekTapMs = 0L
+            changeDelay(sign * 4.5f, "Retardo radio ${if (sign > 0) "+5,0" else "-5,0"} s (doble toque)")
+        } else {
+            lastSeekKeyCode = keyCode
+            lastSeekTapMs = now
+            changeDelay(sign * 0.5f)
+        }
+    }
+
     // ---------- Mando Fire TV ----------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -899,9 +928,9 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             return true
         }
 
-        // 2. Con el cajón lateral abierto: navegación normal del D-Pad
+        // 2. Con el cajón lateral abierto: navegación normal del D-Pad (← en el cajón también puede cerrarlo si lo deseas vía Atrás/Menu)
         if (isDrawerOpen()) {
-            if (down && event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (down && (event.keyCode == KeyEvent.KEYCODE_MENU || event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT)) {
                 toggleDrawer()
                 return true
             }
@@ -909,27 +938,20 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
 
         // 3. Con la barra rápida abierta (tras pulsar OK):
-        //    ←/→ navegan entre los botones; ↑/↓ ajustan retardo; ⏪/⏩ ±5s; MENU abre cajón; OK pulsa el botón enfocado!
+        //    ←/→ navegan entre los 6 botones; ⏪/⏩ ajustan radio (1 toque ±0,5 s / 2 toques ±5 s); ↑/↓ cambian de canal
         if (quickBarActive) {
             if (!down) return super.dispatchKeyEvent(event)
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(0.5f)
-                    resetOverlayTimer(true)
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx - 1)
                     return true
                 }
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-0.5f)
-                    resetOverlayTimer(true)
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx + 1)
                     return true
                 }
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f)
-                    resetOverlayTimer(true)
-                    return true
-                }
-                KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f)
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    handleRadioSeekKey(event.keyCode, event.repeatCount)
                     resetOverlayTimer(true)
                     return true
                 }
@@ -948,19 +970,20 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             }
         }
 
-        // 4. Viendo el vídeo limpio (sin barras abiertas): atajos directos de 1 pulsación
+        // 4. Viendo el vídeo limpio (sin barras abiertas):
+        //    ↑/↓: cambiar de canal · ⏪/⏩: radio ±0,5 s (×2: ±5 s) · ←: pista multiaudio TV · →: cajón lateral · OK: barra rápida
         if (!down) return super.dispatchKeyEvent(event)
         when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
                 if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx - 1)
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
                 if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx + 1)
             }
-            KeyEvent.KEYCODE_DPAD_UP -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(0.5f) else showOverlay()
-            KeyEvent.KEYCODE_DPAD_DOWN -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-0.5f) else showOverlay()
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f) else showAudioTrackDialog()
-            KeyEvent.KEYCODE_MEDIA_REWIND -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f) else showAudioTrackDialog()
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (event.repeatCount == 0) showAudioTrackDialog()
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (event.repeatCount == 0) toggleDrawer()
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND ->
+                handleRadioSeekKey(event.keyCode, event.repeatCount)
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                 if (event.repeatCount == 0) {
                     if (syncStart != 0L) syncTapInternal()
@@ -1049,13 +1072,13 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             quickBarActive = true
             quickBarScroll.visibility = View.VISIBLE
             updateQuickBarLabels()
-            overlayKeys.text = "←/→ elegir botón   OK pulsar   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   Atrás ocultar"
+            overlayKeys.text = "←/→ elegir botón   OK pulsar   ↑/↓ canal   ⏪/⏩ ±0,5 s (×2: ±5 s)   Atrás ocultar"
             if (!wasActive) {
                 quickBar.post { btnChannels.requestFocus() }
             }
         } else {
             closeQuickBar()
-            overlayKeys.text = "OK controles/pistas   ←/→ cambiar canal   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   ▶❚❚ audio   ≡ menú"
+            overlayKeys.text = "↑/↓ canal   ⏪/⏩ ±0,5 s (×2: ±5 s)   ← pistas audio   → menú/canales   OK barra   ▶❚❚ audio"
         }
 
         overlayBox.visibility = View.VISIBLE
