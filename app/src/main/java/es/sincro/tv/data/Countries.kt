@@ -97,7 +97,7 @@ object Countries {
     private val CODE = HashMap<String, String>().also { m -> TABLE.forEach { (id, v) -> v.first.forEach { m[it] = id } } }
     private val FULL: List<Pair<Regex, String>> = TABLE.flatMap { (id, v) -> v.second.map { Regex("\\b" + Regex.escape(it) + "\\b") to id } }
 
-    private fun plain(s: String) = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+    private fun plain(s: String) = Normalizer.normalize(s, Normalizer.Form.NFKD).lowercase().replace(Regex("\\p{M}+"), "")
 
     private val PREFIX = Regex("^[\\s|\\[(#*]*([a-z]{2,3})\\s*(?:[|\\]):\\-–_▎•]|\\s{2})")
     private val SUFFIX = Regex("(?:\\[|\\(|\\s)([A-Za-z]{2,3})[\\])]?\\s*$")
@@ -120,6 +120,12 @@ object Countries {
         "vt" to setOf("55"), "my" to setOf("11"), "jp" to setOf("77"), "ph" to setOf("49"), "fi" to setOf("20"),
         "lv" to setOf("40"), "mxc" to setOf("44"), "arg" to setOf("61"), "mx" to setOf("44"), "se" to setOf("21"),
         "dk" to setOf("28"), "no" to setOf("22"), "ie" to setOf("15"), "lu" to setOf("76"),
+        "in" to setOf("9"), "pak" to setOf("70"), "swe" to setOf("21"), "nor" to setOf("22"), "den" to setOf("28"),
+        "pol" to setOf("30"), "ita" to setOf("17"), "ger" to setOf("4"), "deu" to setOf("4"), "fra" to setOf("18"),
+        "esp" to setOf("16"), "spa" to setOf("16"), "por" to setOf("19"), "ned" to setOf("10"), "aus" to setOf("3"),
+        "nzl" to setOf("29"), "usa" to setOf("1"), "can" to setOf("7"), "mex" to setOf("44"), "bra" to setOf("60"),
+        "punjabi" to setOf("9"), "malayalam" to setOf("9"), "kannada" to setOf("9"), "gujarati" to setOf("9"),
+        "marathi" to setOf("9"), "hindi" to setOf("9"), "pb" to setOf("9"), "tm" to setOf("9"), "kn" to setOf("9"),
         "afr" to setOf("14", "43", "57"), "asia" to setOf("9", "70"), "crb" to setOf("75"),
         "ar" to MENA, "lat" to LATAM, "eu" to null,
         "bee" to null, "sk" to null, "ko" to null, "mk" to null, "cg" to null, "am" to null, "uz" to null, "tj" to null,
@@ -142,12 +148,21 @@ object Countries {
     fun ofProviderLabel(label: String): Set<String>? {
         val p = plain(label).trim()
         val bar = p.indexOf('|')
-        if (bar in 1..6) {
-            val code = p.substring(0, bar).trim().trim('[', '(', ' ').substringBefore('-').trim()
+        if (bar in 1..12) {
+            val rawPrefix = p.substring(0, bar).trim().trim('[', '(', ' ')
+            // "PL-VIP|", "UK-NOWTV|", "UK-BBCI|", "IN-PREM|", "ES-C|": cuenta lo de antes del guion
+            val code = rawPrefix.substringBefore('-').trim()
             val rest = p.substring(bar + 1)
-            if (!PROVIDER.containsKey(code)) return null
-            for ((re, set) in REFINE) if (re.containsMatchIn(rest)) return set ?: NO_COUNTRY
-            return PROVIDER[code] ?: NO_COUNTRY
+            if (PROVIDER.containsKey(code)) {
+                for ((re, set) in REFINE) if (re.containsMatchIn(rest)) return set ?: NO_COUNTRY
+                return PROVIDER[code] ?: NO_COUNTRY
+            }
+            // "HBO Max UK|", "DAZN ES|"
+            val lastWord = rawPrefix.split(Regex("[^a-z]+")).lastOrNull { it.isNotBlank() }
+            if (lastWord != null && PROVIDER.containsKey(lastWord)) {
+                return PROVIDER[lastWord] ?: NO_COUNTRY
+            }
+            return null
         }
         val first = p.split(Regex("[^a-z]+")).firstOrNull { it.isNotBlank() } ?: return null
         LEADING[first]?.let { return setOf(it) }

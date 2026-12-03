@@ -10,8 +10,8 @@ android {
         applicationId = "es.sincro.tv"
         minSdk = 22
         targetSdk = 34
-        versionCode = 30
-        versionName = "2.1.0"
+        versionCode = 31
+        versionName = "2.2.0"
     }
     // Firma: en GitHub Actions viene de los secretos del repositorio; en local, de app/sincro.keystore (no se sube)
     signingConfigs {
@@ -39,7 +39,7 @@ android {
         unitTests.all {
             it.environment("LIVE", System.getenv("LIVE") ?: "0")
             System.getenv("COUNTRIES")?.let { c -> it.environment("COUNTRIES", c) }
-            listOf("CANALES_CSV", "ST_CACHE", "REPORT").forEach { k ->
+            listOf("CANALES_CSV", "CLAUDE_TSV", "ST_CACHE", "REPORT").forEach { k ->
                 System.getenv(k)?.let { v -> it.environment(k, v) }
             }
             it.maxHeapSize = "3g"

@@ -61,24 +61,38 @@ class CoreLogicTest {
     @Test
     fun matchingPaisesYAutoAsignacion() {
         val list = listOf(
-            Channel("ES| DAZN 1 FHD", "ES| DEPORTES", "http://x/1.ts"),
-            Channel("ES| DAZN 1 HEVC", "ES| DEPORTES", "http://x/2.ts"),
+            Channel("ES| DAZN 1 FHD ᴿᴬᵂ", "ES| SPAIN VIP ᴿᴬᵂ", "http://x/1.ts"),
+            Channel("ES| DAZN 1 ᴴᴰ", "ES| DAZN EXCLUSIVE ᴴᴰ/ᴿᴬᵂ", "http://x/2.ts"),
+            Channel("ES| DAZN 1 ᴿᴬᵂ", "ES| DAZN EXCLUSIVE ᴴᴰ/ᴿᴬᵂ", "http://x/2b.ts"),
             Channel("FR| DAZN 1 FHD", "FR| SPORT", "http://x/3.ts"),
             Channel("ES| DAZN 2 FHD", "ES| DEPORTES", "http://x/4.ts"),
             Channel("UK| ITV 1 +1 HD", "UK| GENERAL", "http://x/5.ts"),
+            Channel("ES| M.LALIGA 5 FHD [LIVEEVENT]", "ES| M+ LALIGA", "http://x/6.ts"),
+            Channel("ES| M+ ELLAS VAMOS ᴿᴬᵂ", "ES| SPAIN VIP ᴿᴬᵂ", "http://x/7.ts"),
+            Channel("ES| LALIGA TV BAR 2 [LIVEEVENT]", "ES| M+ LALIGA", "http://x/8.ts"),
+            Channel("IT| SPORT ITALIA 4K", "IT| ITALY UHD/4K", "http://x/9.ts"),
+            Channel("UK| BBC1 HEVC HD", "UK| GENERAL HEVC", "http://x/10.ts"),
         )
         val idx = ChannelIndex(list)
         val esMatches = AutoAssign.clearMatches(idx, "DAZN 1", "16")
-        assertEquals(2, esMatches.size)
-        assertTrue(esMatches.all { it.name.startsWith("ES| DAZN 1") })
+        assertEquals(3, esMatches.size)
+        // FHD RAW debe quedar primero y RAW por delante de HD en el mismo grupo
+        assertEquals("ES| DAZN 1 FHD ᴿᴬᵂ", esMatches[0].name)
+        assertEquals("ES| DAZN 1 ᴿᴬᵂ", esMatches[1].name)
 
         val frMatches = AutoAssign.clearMatches(idx, "DAZN 1", "18")
         assertEquals(1, frMatches.size)
         assertEquals("FR| DAZN 1 FHD", frMatches.first().name)
 
+        assertEquals(1, AutoAssign.clearMatches(idx, "M. LaLiga 5", "16").size)
+        assertEquals(1, AutoAssign.clearMatches(idx, "Ellas Vamos", "16").size)
+        assertEquals(1, AutoAssign.clearMatches(idx, "La Liga TV Bar M2", "16").size)
+        assertEquals(1, AutoAssign.clearMatches(idx, "Sportitalia", "17").size)
+        assertEquals(1, AutoAssign.clearMatches(idx, "BBC One", "2").size)
+
         assertTrue(AutoAssign.isTimeshift("UK| ITV 1 +1 HD"))
         assertEquals("16", Countries.ofChannel("ES| M+ LALIGA FHD", "ES| DEPORTES"))
-        assertEquals("FHD", Channel("ES| DAZN 1 FHD", "", "").qualityBadge())
+        assertEquals("FHD RAW", Channel("ES| DAZN 1 FHD ᴿᴬᵂ", "", "").qualityBadge())
         assertEquals("4K", Channel("ES| M+ LALIGA 4K", "", "").qualityBadge())
     }
 

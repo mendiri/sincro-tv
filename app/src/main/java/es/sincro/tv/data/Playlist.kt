@@ -12,13 +12,20 @@ import java.lang.ref.SoftReference
 import java.text.Normalizer
 
 data class Channel(val name: String, val group: String, val url: String) {
-    /** Etiqueta corta de calidad extraída del nombre para mostrar en badges de UI. */
+    /** Etiqueta corta de calidad extraída del nombre/categoría (incluyendo superíndices Unicode). */
     fun qualityBadge(): String? {
-        val n = name.lowercase()
+        val n = Normalizer.normalize("$name $group", Normalizer.Form.NFKD).lowercase()
+        val raw = Regex("\\braw\\b").containsMatchIn(n)
+        val fps = when {
+            n.contains("60fps") -> " 60"
+            n.contains("50fps") -> " 50"
+            else -> ""
+        }
         return when {
-            n.contains("4k") || n.contains("uhd") || n.contains("2160") -> "4K"
+            n.contains("4k") || n.contains("uhd") || n.contains("3840p") || n.contains("2160") -> if (raw) "4K RAW" else "4K"
             n.contains("hevc") || n.contains("h265") -> "HEVC"
-            n.contains("fhd") || n.contains("1080") -> "FHD"
+            n.contains("fhd") || n.contains("1080") -> if (raw) "FHD RAW$fps" else "FHD"
+            raw -> "RAW$fps"
             Regex("\\bhd\\b").containsMatchIn(n) || n.contains("720") -> "HD"
             Regex("\\bsd\\b").containsMatchIn(n) -> "SD"
             else -> null
@@ -364,28 +371,44 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
 
 object Names {
     private val NOISE = setOf(
-        "hd", "fhd", "uhd", "sd", "4k", "8k", "hevc", "h265", "h264", "1080", "1080p", "720", "720p",
-        "50fps", "60fps", "ver", "partido", "gratis", "es", "esp", "spain", "espana", "vip", "raw", "backup", "plus", "multi", "audio", "hdr",
+        "hd", "fhd", "uhd", "sd", "4k", "8k", "hevc", "h265", "h264", "1080", "1080p", "720", "720p", "3840p", "2160p", "1920p",
+        "50fps", "60fps", "ver", "partido", "gratis", "es", "esp", "spain", "espana", "vip", "raw", "backup", "bkp", "bk",
+        "plus", "multi", "audio", "hdr", "ultra", "lq", "hq", "gold", "liveevent", "live",
     )
 
+    private val WORD_NUM = mapOf("one" to "1", "two" to "2", "three" to "3", "four" to "4", "five" to "5", "six" to "6")
+
     fun normalize(s: String): String {
-        var t = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
+        // NFKD convierte superíndices Unicode (ᴿᴬᵂ -> RAW, ᴴᴰ -> HD, ᵁᴴᴰ -> UHD, ³⁸⁴⁰ᴾ -> 3840P, ⁶⁰ᶠᵖˢ -> 60fps)
+        var t = Normalizer.normalize(s, Normalizer.Form.NFKD).lowercase().replace(Regex("\\p{M}+"), "")
         t = t.replace(Regex("\\(.*?\\)|\\[.*?]"), " ")
-        t = t.replace(Regex("^[^|]{1,10}\\|"), " ")
+        t = t.replace(Regex("^[^|]{1,12}\\|"), " ")
         t = t.replace(Regex("^[a-z]{2,4}\\s*:"), " ")
-        t = t.replace("laligatv", "laliga tv").replace("laliga4sports", "laliga 4sports")
-        t = t.replace(Regex("\\b([a-z]{2,})(\\d{1,2})\\b"), "$1 $2")
-        t = t.replace("m+", " movistar ").replace("m. ", " movistar ")
+        t = t.replace(Regex("#\\s*v\\b"), " vamos ")                    // "#V" / "M.ELLAS #V" -> "vamos"
+        t = t.replace(Regex("\\bm\\s*[.+]\\s*"), " movistar ")          // "M+ LALIGA", "M.LALIGA", "M.DEPORTES"
+        t = t.replace(Regex("\\b([a-z]{2,})tv\\b"), "$1 tv")            // "LEVANTETV", "CHELSEATV", "VGTV", "SPORTTV", "LALIGATV"
+        t = t.replace("laliga4sports", "laliga 4 sport")
         t = t.replace(Regex("\\bla\\s+liga\\b"), "laliga")
         t = t.replace(Regex("\\bliga\\s+de\\s+campeones\\b"), "champions")
+        t = t.replace(Regex("\\beurosports\\b"), "eurosport")
+        t = t.replace(Regex("\\bsports\\b"), "sport")                   // "Sky Sports" = "Sky Sport", "beIN Sports" = "beIN Sport"
+        t = t.replace(Regex("\\bm([2-9])\\b"), "$1")                    // "Bar M2" -> "Bar 2"
+        t = t.replace(Regex("\\b([a-z]{2,})(\\d{1,2})\\b"), "$1 $2")    // "ITV2" = "ITV 2", "LA2" = "LA 2"
         t = t.replace(Regex("[^a-z0-9]+"), " ")
-        return t.trim().replace(Regex("\\s+"), " ")
+        val parts = t.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        // Convierte "one/two/..." en número cuando acompaña a un nombre ("BBC One" -> "bbc 1"), pero no si es la 1ª palabra
+        val mapped = parts.mapIndexed { idx, w -> if (idx > 0) (WORD_NUM[w] ?: w) else w }
+        return mapped.joinToString(" ")
     }
 
     fun tokens(s: String): Set<String> = tokensFromNormalized(normalize(s))
 
     fun tokensFromNormalized(norm: String): Set<String> =
         norm.split(' ').filter { it.isNotBlank() && it !in NOISE }.toSet()
+
+    /** Clave compacta sin espacios ni etiquetas de calidad, para emparejar "Sportitalia" == "Sport Italia". */
+    fun compactKey(s: String): String =
+        normalize(s).split(' ').filter { it.isNotBlank() && it !in NOISE && it != "tv" }.joinToString("")
 
     fun key(siteName: String) = tokens(siteName).sorted().joinToString(" ")
 
@@ -397,18 +420,43 @@ object Names {
     fun siteCountry(name: String): String? = Countries.ofStationName(name)
     fun channelCountry(name: String, group: String): String? = Countries.ofChannel(name, group)
 
-    /** En Fire TV Stick 4K Max (HEVC/4K hardware), FHD/HEVC/4K son ideales; backup y SD quedan detrás. */
-    fun quality(name: String): Double {
-        val n = name.lowercase()
-        return when {
-            n.contains("backup") || n.contains("bkp") -> -0.03
-            n.contains("fhd") || n.contains("1080") -> 0.025
-            n.contains("hevc") || n.contains("h265") -> 0.02
-            n.contains("uhd") || n.contains("4k") -> 0.015
-            Regex("\\bhd\\b").containsMatchIn(n) -> 0.01
-            Regex("\\bsd\\b").containsMatchIn(n) -> -0.015
-            else -> 0.0
+    /**
+     * Puntuación de calidad y estabilidad optimizada para Fire TV Stick 4K Max:
+     * prioriza streams RAW / 50-60fps / VIP / PRIME / EXCLUSIVE / FHD / HEVC y relega SD / LQ / backup.
+     */
+    fun quality(name: String, group: String = "", wantUhd: Boolean = false): Double {
+        val n = Normalizer.normalize(name, Normalizer.Form.NFKD).lowercase()
+        val g = Normalizer.normalize(group, Normalizer.Form.NFKD).lowercase()
+        var q = 0.0
+        val rawInName = Regex("\\braw\\b").containsMatchIn(n)
+        val rawInGroup = Regex("\\braw\\b").containsMatchIn(g)
+        val isRaw = rawInName || rawInGroup
+        val is60 = n.contains("60fps") || g.contains("60fps") || n.contains("50fps") || g.contains("50fps")
+        val isUhd = n.contains("uhd") || n.contains("4k") || n.contains("3840p") || n.contains("2160")
+        val isFhd = n.contains("fhd") || n.contains("1080")
+        val isHevc = n.contains("hevc") || n.contains("h265")
+        val isHd = Regex("\\bhd\\b").containsMatchIn(n) || n.contains("720")
+        val isSd = Regex("\\bsd\\b").containsMatchIn(n)
+        val isLq = Regex("\\blq\\b").containsMatchIn(n)
+        val isBkp = n.contains("backup") || n.contains("bkp") || Regex("\\bbk\\b").containsMatchIn(n)
+
+        if (wantUhd && isUhd) q += 0.09
+        if (rawInName) q += 0.055 else if (rawInGroup && !isSd && !isHd) q += 0.025
+        if (is60) q += 0.025
+        when {
+            isUhd -> q += if (wantUhd) 0.03 else 0.028
+            isFhd -> q += 0.035
+            isHevc -> q += 0.030
+            isHd -> q += 0.012
+            isSd -> q -= 0.035
         }
+        // Bonus ligero por categorías premium conocidas del proveedor
+        if (g.contains("prime") && isRaw) q += 0.015
+        if (g.contains("vip") || g.contains("exclusive")) q += 0.010
+        if (g.contains("tivify")) q -= 0.012
+        if (isLq) q -= 0.04
+        if (isBkp) q -= 0.045
+        return q
     }
 
     fun scoreTokens(a: Set<String>, b: Set<String>): Double {
@@ -436,6 +484,25 @@ class ChannelIndex(val channels: List<Channel>, pre: Precomputed? = null) {
         toks.forEachIndexed { i, ts -> ts.forEach { t -> m.getOrPut(t) { ArrayList() }.add(i) } }
     }
     private val norm: Array<String> by lazy { pre?.norm ?: Array(channels.size) { Names.normalize(channels[it].name) } }
+    private val compactInverted: Map<String, MutableList<Int>> by lazy {
+        HashMap<String, MutableList<Int>>().also { m ->
+            channels.indices.forEach { i ->
+                val ck = Names.compactKey(channels[i].name)
+                if (ck.length >= 4) m.getOrPut(ck) { ArrayList(2) }.add(i)
+            }
+        }
+    }
+
+    fun compactMatches(siteName: String, countryId: String?): List<Channel> {
+        val ck = Names.compactKey(siteName)
+        if (ck.length < 4) return emptyList()
+        val idxs = compactInverted[ck] ?: return emptyList()
+        val want = Names.siteCountry(siteName) ?: countryId
+        return idxs.asSequence()
+            .filter { i -> want == null || country[i]?.contains(want) == true }
+            .map { channels[it] }
+            .toList()
+    }
 
     fun precomputed() = Precomputed(toks, country, norm)
 
@@ -477,6 +544,7 @@ class ChannelIndex(val channels: List<Channel>, pre: Precomputed? = null) {
             }
         }
         val want = Names.siteCountry(siteName) ?: countryId
+        val wantUhd = Regex("(?i)\\b(uhd|4k|3840p)\\b").containsMatchIn(siteName)
         return cands.asSequence()
             .filter { i -> !(strict && want != null && country[i]?.contains(want) != true) }
             .map { i ->
@@ -485,7 +553,7 @@ class ChannelIndex(val channels: List<Channel>, pre: Precomputed? = null) {
                 if (want != null && c != null) sc += if (want in c) 0.15 else -0.6
                 if (want != null && c == null) sc -= 0.05
                 if (want == null && c != null && "16" in c) sc += 0.05
-                sc += Names.quality(channels[i].name)
+                sc += Names.quality(channels[i].name, channels[i].group, wantUhd)
                 channels[i] to sc
             }
             .filter { it.second > 0.3 }
