@@ -86,42 +86,52 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
         } catch (_: Exception) { Http.UA }
 
     @Synchronized
-    fun ensureLoaded(url: String, force: Boolean = false) {
+    fun ensureLoaded(url: String, force: Boolean = false, onProgress: ((String) -> Unit)? = null) {
         if (url.isBlank()) throw IOException("Falta el enlace de tu lista de canales")
-        val prevUrl = db?.getMeta("url") ?: (if (urlFile.exists()) urlFile.readText() else "")
+        val prevUrl = db?.getMeta("url")?.ifBlank { null }
+            ?: (if (urlFile.exists()) runCatching { urlFile.readText() }.getOrDefault("") else "")
         val sameUrl = prevUrl == url
-        val lastUpdated = db?.getMeta("updated_at")?.toLongOrNull() ?: if (file.exists()) file.lastModified() else 0L
+        val hasLocalFile = file.exists() && file.length() > 128
+        val fileAgeMs = if (hasLocalFile) System.currentTimeMillis() - file.lastModified() else Long.MAX_VALUE
+        val dbCount = db?.channelCount() ?: 0
+        val dbUpdated = db?.getMeta("updated_at")?.toLongOrNull() ?: 0L
         val dbVersion = db?.getMeta("app_version")?.toIntOrNull() ?: -1
-        val hasData = if (db != null) db.channelCount() > 0 else file.exists()
 
-        val stale = force || !hasData || !sameUrl ||
-            System.currentTimeMillis() - lastUpdated > 12 * 3600_000L
+        // Si ya tenemos el playlist.m3u reciente (<12 h) de la misma URL (p. ej. al actualizar de v1.26), no lo volvemos a bajar!
+        val dbFresh = db != null && dbCount > 0 && sameUrl && (System.currentTimeMillis() - dbUpdated < 12 * 3600_000L)
+        val fileFresh = hasLocalFile && sameUrl && fileAgeMs < 12 * 3600_000L
+        val needDownload = force || !(dbFresh || fileFresh)
 
         var downloaded = false
-        if (stale) {
+        if (needDownload) {
             try {
-                download(url)
+                download(url, onProgress)
                 writeAtomic(urlFile, url)
                 db?.setMeta("url", url)
                 db?.setMeta("updated_at", System.currentTimeMillis().toString())
                 downloaded = true
             } catch (e: Exception) {
-                if (!hasData || !sameUrl) throw e
+                val hasFallback = (db != null && dbCount > 0 && sameUrl) || (hasLocalFile && sameUrl)
+                if (!hasFallback) throw e
             }
         }
 
         if (db != null) {
-            val needImport = downloaded || db.channelCount() == 0 || dbVersion != version
+            val needImport = downloaded || dbCount == 0 || dbVersion != version
             if (needImport && file.exists()) {
+                onProgress?.invoke("Leyendo lista IPTV…")
                 val list = file.bufferedReader().use { parse(it) }
-                val ix = ChannelIndex(list)
-                db.replaceChannels(list, ix.precomputed())
+                onProgress?.invoke("Guardando ${list.size} canales…")
+                db.replaceChannels(list) { done, total ->
+                    onProgress?.invoke("Guardando canales: ${done / 1000}k / ${total / 1000}k…")
+                }
+                db.setMeta("url", url)
                 db.setMeta("app_version", version.toString())
                 db.setMeta("updated_at", System.currentTimeMillis().toString())
                 cachedCount = list.size
-                idxRef = SoftReference(ix)
+                idxRef = null
             } else {
-                cachedCount = db.channelCount()
+                cachedCount = dbCount
             }
             return
         }
@@ -197,32 +207,61 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
         db?.setMeta("ua", ua)
     }
 
-    private fun download(url: String) {
+    private fun download(url: String, onProgress: ((String) -> Unit)? = null) {
         val tried = mutableListOf<String>()
         var authFailed = false
+        // Prueba primero el UA que ya funcionó anteriormente
+        val savedUa = userAgent
+        val uas = (listOf(savedUa) + Http.PLAYER_UAS).distinct()
+
         for (link in listOf(url, swapScheme(url)).distinct()) {
             val xt = Xtream.from(link)
-            for (ua in Http.PLAYER_UAS) {
+            var schemeNetworkDead = false
+            for (ua in uas) {
+                if (schemeNetworkDead) break
                 if (xt != null) {
                     try {
+                        onProgress?.invoke("Descargando lista (API Xtream)…")
                         writeAtomic(file, xt.toM3u(ua))
                         saveUa(ua)
                         return
                     } catch (_: Xtream.BadLogin) {
                         authFailed = true; tried += "API: usuario o contraseña no válidos"
-                    } catch (e: Exception) { tried += "API: ${e.message}" }
-                    try {
-                        fetchM3u(xt.m3uUrl, ua)
-                        saveUa(ua)
-                        return
-                    } catch (e: Exception) { tried += "get.php: ${e.message}" }
+                    } catch (e: java.net.SocketTimeoutException) {
+                        tried += "API: timeout"
+                        schemeNetworkDead = true
+                    } catch (e: java.net.ConnectException) {
+                        tried += "API: sin conexión"
+                        schemeNetworkDead = true
+                    } catch (e: Exception) {
+                        tried += "API: ${e.message}"
+                    }
+                    if (!schemeNetworkDead) {
+                        try {
+                            onProgress?.invoke("Descargando lista M3U…")
+                            fetchM3u(xt.m3uUrl, ua, onProgress)
+                            saveUa(ua)
+                            return
+                        } catch (e: java.net.SocketTimeoutException) {
+                            tried += "get.php: timeout"
+                            schemeNetworkDead = true
+                        } catch (e: Exception) {
+                            tried += "get.php: ${e.message}"
+                        }
+                    }
                 }
-                if (xt == null || link != xt.m3uUrl) {
+                if (!schemeNetworkDead && (xt == null || link != xt.m3uUrl)) {
                     try {
-                        fetchM3u(link, ua)
+                        onProgress?.invoke("Descargando lista M3U…")
+                        fetchM3u(link, ua, onProgress)
                         saveUa(ua)
                         return
-                    } catch (e: Exception) { tried += "enlace: ${e.message}" }
+                    } catch (e: java.net.SocketTimeoutException) {
+                        tried += "enlace: timeout"
+                        schemeNetworkDead = true
+                    } catch (e: Exception) {
+                        tried += "enlace: ${e.message}"
+                    }
                 }
             }
         }
@@ -241,12 +280,28 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
         else -> u
     }
 
-    private fun fetchM3u(url: String, ua: String) {
+    private fun fetchM3u(url: String, ua: String, onProgress: ((String) -> Unit)? = null) {
         val req = Request.Builder().url(url).header("User-Agent", ua).build()
         Net.iptvClient().newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw HttpError(r.code)
             val tmp = File(dir, "playlist.tmp")
-            tmp.outputStream().use { out -> r.body!!.byteStream().copyTo(out) }
+            tmp.outputStream().use { out ->
+                val ins = r.body!!.byteStream()
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                var lastMb = -1L
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                    val mb = total / (1024 * 1024)
+                    if (mb != lastMb && mb > 0) {
+                        lastMb = mb
+                        onProgress?.invoke("Descargando lista: $mb MB…")
+                    }
+                }
+            }
             val head = tmp.inputStream().use { String(it.readNBytesCompat(2048)) }
             if (!head.contains("#EXT")) { tmp.delete(); throw IOException("no es una lista M3U") }
             if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
@@ -327,7 +382,10 @@ object Names {
         return t.trim().replace(Regex("\\s+"), " ")
     }
 
-    fun tokens(s: String): Set<String> = normalize(s).split(' ').filter { it.isNotBlank() && it !in NOISE }.toSet()
+    fun tokens(s: String): Set<String> = tokensFromNormalized(normalize(s))
+
+    fun tokensFromNormalized(norm: String): Set<String> =
+        norm.split(' ').filter { it.isNotBlank() && it !in NOISE }.toSet()
 
     fun key(siteName: String) = tokens(siteName).sorted().joinToString(" ")
 

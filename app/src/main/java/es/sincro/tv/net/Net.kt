@@ -129,13 +129,13 @@ object Net {
         }
     }
 
-    /** Cliente OkHttp para peticiones IPTV cortas (descarga M3U / API Xtream). */
+    /** Cliente OkHttp para descargas de lista IPTV (M3U / API Xtream grandes). */
     fun iptvClient(): OkHttpClient = apiClient ?: run {
         val proxy = currentProxy()
         Http.client.newBuilder()
             .proxy(proxy)
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .build()
             .also { apiClient = it }
     }

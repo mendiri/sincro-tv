@@ -170,6 +170,23 @@ object Countries {
         return (byPrefix(name) ?: byPrefix(group) ?: byFullName(group) ?: byFullName(name))?.let { setOf(it) }
     }
 
+    /** Versión rápida para importación masiva: cachea el país de la categoría (se repite miles de veces). */
+    fun ofChannelSetFast(name: String, group: String, groupCache: MutableMap<String, Set<String>?>): Set<String>? {
+        val byName = ofProviderLabel(name)
+        if (byName != null && byName.isNotEmpty() && codeOf(name) !in ZONE_CODES) return byName
+        val byGroup = if (groupCache.containsKey(group)) {
+            groupCache[group]
+        } else {
+            val computed = ofProviderLabel(group)
+                ?: (byPrefix(group) ?: byFullName(group))?.let { setOf(it) }
+            groupCache[group] = computed
+            computed
+        }
+        if (byGroup != null && (byGroup.isNotEmpty() || byName == null)) return byGroup
+        byName?.let { return it }
+        return (byPrefix(name) ?: byFullName(name))?.let { setOf(it) }
+    }
+
     fun channelIs(name: String, group: String, id: String): Boolean? {
         val s = ofChannelSet(name, group) ?: return null
         return id in s

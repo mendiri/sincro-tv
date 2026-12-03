@@ -8,16 +8,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Base de datos SQLite + FTS4 de Sincro TV 2.0.
- * - Almacena la lista IPTV en disco en vez de mantener 50+ MB de objetos en RAM.
- * - Búsqueda instantánea por texto (FTS4) y navegación por categorías sin sobrecargar el Fire TV.
- * - Asignaciones de canales transaccionales (sin corrupción al apagar la tele).
+ * Base de datos SQLite de Sincro TV 2.0 (v2 optimizada para Fire TV eMMC):
+ * - Sin FTS4 pesado en inserción: importa 80.000+ canales en pocos segundos.
+ * - Búsqueda directa por subcadena (LIKE sobre nombre y categoría normalizados) en ~30 ms.
+ * - Asignaciones transaccionales y seguras.
  */
 class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSION) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+        db.execSQL("PRAGMA synchronous = NORMAL")
+        db.execSQL("PRAGMA temp_store = MEMORY")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -29,13 +31,13 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
                 grp TEXT NOT NULL,
                 url TEXT NOT NULL,
                 norm TEXT NOT NULL,
+                grp_norm TEXT NOT NULL,
                 toks TEXT NOT NULL,
                 country TEXT
             )
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX idx_channels_grp ON channels(grp)")
-        db.execSQL("CREATE VIRTUAL TABLE channels_fts USING fts4(norm, grp, tokenize=simple)")
 
         db.execSQL(
             """
@@ -62,7 +64,27 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Futuras migraciones
+        if (oldVersion < 2) {
+            // Quitar FTS4 lento de v2.0.0 y recrear tabla channels limpia (conserva mappings intactos!)
+            db.execSQL("DROP TABLE IF EXISTS channels_fts")
+            db.execSQL("DROP TABLE IF EXISTS channels")
+            db.execSQL(
+                """
+                CREATE TABLE channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    grp TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    norm TEXT NOT NULL,
+                    grp_norm TEXT NOT NULL,
+                    toks TEXT NOT NULL,
+                    country TEXT
+                )
+                """.trimIndent(),
+            )
+            db.execSQL("CREATE INDEX idx_channels_grp ON channels(grp)")
+            db.delete("meta", "k = ?", arrayOf("app_version"))
+        }
     }
 
     // ---------- Metadatos ----------
@@ -84,78 +106,70 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
             if (c.moveToFirst()) c.getInt(0) else 0
         }
 
-    /** Reemplaza toda la lista IPTV dentro de una única transacción rápida. */
-    fun replaceChannels(list: List<Channel>, precomputed: ChannelIndex.Precomputed? = null) {
+    /**
+     * Inserción masiva ultrarrápida con caché de categorías (evita recalcular países/normalizaciones repetidas).
+     */
+    fun replaceChannels(list: List<Channel>, onProgress: ((Int, Int) -> Unit)? = null) {
         val db = writableDatabase
+        val total = list.size
+        val groupNormCache = HashMap<String, String>(512)
+        val groupCountryCache = HashMap<String, Set<String>?>(512)
+
         db.beginTransaction()
         try {
+            db.execSQL("DROP INDEX IF EXISTS idx_channels_grp")
             db.delete("channels", null, null)
-            db.delete("channels_fts", null, null)
             val insCh = db.compileStatement(
-                "INSERT INTO channels(id, name, grp, url, norm, toks, country) VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO channels(id, name, grp, url, norm, grp_norm, toks, country) VALUES(?,?,?,?,?,?,?,?)",
             )
-            val insFts = db.compileStatement(
-                "INSERT INTO channels_fts(docid, norm, grp) VALUES(?,?,?)",
-            )
-            for (i in list.indices) {
+            for (i in 0 until total) {
                 val ch = list[i]
-                val norm = precomputed?.norm?.get(i) ?: Names.normalize(ch.name)
-                val toks = precomputed?.toks?.get(i)?.joinToString(" ") ?: Names.tokens(ch.name).joinToString(" ")
-                val coSet = precomputed?.country?.get(i) ?: Countries.ofChannelSet(ch.name, ch.group)
+                val norm = Names.normalize(ch.name)
+                val grpNorm = groupNormCache.getOrPut(ch.group) { Names.normalize(ch.group) }
+                val toks = Names.tokensFromNormalized(norm).joinToString(" ")
+                val coSet = Countries.ofChannelSetFast(ch.name, ch.group, groupCountryCache)
                 val coStr = coSet?.joinToString(",")
-                val id = (i + 1).toLong()
 
                 insCh.clearBindings()
-                insCh.bindLong(1, id)
+                insCh.bindLong(1, (i + 1).toLong())
                 insCh.bindString(2, ch.name)
                 insCh.bindString(3, ch.group)
                 insCh.bindString(4, ch.url)
                 insCh.bindString(5, norm)
-                insCh.bindString(6, toks)
-                if (coStr == null) insCh.bindNull(7) else insCh.bindString(7, coStr)
+                insCh.bindString(6, grpNorm)
+                insCh.bindString(7, toks)
+                if (coStr == null) insCh.bindNull(8) else insCh.bindString(8, coStr)
                 insCh.executeInsert()
 
-                insFts.clearBindings()
-                insFts.bindLong(1, id)
-                insFts.bindString(2, norm)
-                insFts.bindString(3, Names.normalize(ch.group))
-                insFts.executeInsert()
+                if (onProgress != null && (i % 5000 == 0 || i == total - 1)) {
+                    onProgress(i + 1, total)
+                }
             }
+            db.execSQL("CREATE INDEX idx_channels_grp ON channels(grp)")
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    /** Búsqueda instantánea FTS4 (por prefijo de palabra en nombre o categoría), con fallback LIKE. */
+    /** Búsqueda rápida por subcadena en nombre y categoría normalizados. */
     fun searchChannels(query: String, limit: Int = 200): List<Channel> {
         val terms = Names.normalize(query).split(' ').filter { it.isNotBlank() }
         if (terms.isEmpty()) return sampleChannels(limit)
-        val ftsQuery = terms.joinToString(" ") { "${it.replace("\"", "")}*" }
-        val out = ArrayList<Channel>(minOf(limit, 64))
-        try {
-            val sql = """
-                SELECT c.name, c.grp, c.url
-                FROM channels_fts f
-                JOIN channels c ON c.id = f.docid
-                WHERE channels_fts MATCH ?
-                LIMIT ?
-            """.trimIndent()
-            readableDatabase.rawQuery(sql, arrayOf(ftsQuery, limit.toString())).use { cur ->
-                while (cur.moveToNext()) {
-                    out += Channel(cur.getString(0), cur.getString(1), cur.getString(2))
-                }
-            }
-        } catch (_: Exception) {
-            // Fallback por LIKE si algún carácter raro molesta a FTS
+        val where = terms.joinToString(" AND ") { "(norm LIKE ? OR grp_norm LIKE ?)" }
+        val args = ArrayList<String>(terms.size * 2 + 1)
+        for (t in terms) {
+            args += "%$t%"
+            args += "%$t%"
         }
-        if (out.isEmpty()) {
-            val where = terms.joinToString(" AND ") { "norm LIKE ?" }
-            val args = terms.map { "%$it%" }.toTypedArray() + limit.toString()
-            readableDatabase.rawQuery("SELECT name, grp, url FROM channels WHERE $where LIMIT ?", args).use { cur ->
-                while (cur.moveToNext()) {
-                    out += Channel(cur.getString(0), cur.getString(1), cur.getString(2))
-                }
+        args += limit.toString()
+        val out = ArrayList<Channel>(minOf(limit, 64))
+        readableDatabase.rawQuery(
+            "SELECT name, grp, url FROM channels WHERE $where LIMIT ?",
+            args.toTypedArray(),
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                out += Channel(cur.getString(0), cur.getString(1), cur.getString(2))
             }
         }
         return out
@@ -189,7 +203,6 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
         return out
     }
 
-    /** Carga ligera desde SQLite para construir ChannelIndex cuando hace falta matching masivo. */
     fun loadIndexData(): ChannelIndex {
         val n = channelCount()
         val list = ArrayList<Channel>(n)
@@ -304,6 +317,6 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
     }
 
     companion object {
-        private const val VERSION = 1
+        private const val VERSION = 2
     }
 }

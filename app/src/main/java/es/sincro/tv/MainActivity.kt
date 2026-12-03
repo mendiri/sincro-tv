@@ -218,8 +218,19 @@ class MainActivity : Activity() {
                 app.startRadio()
 
                 status.text = "Actualizando la guía deportiva…"
+                var lastPlaylistMsg = "Cargando lista IPTV…"
                 val playlistJob = async(Dispatchers.IO) {
-                    runCatching { app.playlist.ensureLoaded(p.m3u, force) }
+                    runCatching {
+                        app.playlist.ensureLoaded(p.m3u, force) { msg ->
+                            lastPlaylistMsg = msg
+                            runOnUiThread {
+                                val lm = lastMatches
+                                if (lm != null && lastPlaylist == null) {
+                                    status.text = statusLine(lm, null) + "   ·   $msg"
+                                }
+                            }
+                        }
+                    }
                 }
                 guideNote = null
                 val matches = withContext(Dispatchers.IO) {
@@ -232,7 +243,8 @@ class MainActivity : Activity() {
                     withContext(Dispatchers.IO) { GuideCache.save(filesDir, ms) }
                 }
                 lastMatches = matches
-                status.text = statusLine(matches, null) + "   ·   Cargando lista IPTV…"
+                lastPlaylist = null
+                status.text = statusLine(matches, null) + "   ·   $lastPlaylistMsg"
                 val playlist = playlistJob.await()
                 lastPlaylist = playlist
                 status.text = statusLine(matches, playlist)
