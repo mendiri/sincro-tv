@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sincro TV · Mando en directo</title>
+  <link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<nav class="top">
+  <span class="brand">Sincro TV</span>
+  <a href="/mando" class="on">Mando</a>
+  <a href="/canales">Canales</a>
+  <a href="/">Ajustes</a>
+</nav>
+
+<main>
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <div id="title" style="font-size:19px;font-weight:500">Sin reproducción activa</div>
+        <div id="sub" class="hint">Abre un partido en la tele para controlarlo desde aquí.</div>
+      </div>
+      <span id="livePill" class="pill">En espera</span>
+    </div>
+    <div id="routeLine" class="hint"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <b style="flex:1">Radio y sincronización</b>
+      <span id="delayVal" style="font-size:22px;font-weight:500;font-variant-numeric:tabular-nums">30,0 s</span>
+    </div>
+    <div id="radioLine" class="hint">Cargando…</div>
+    <div class="bar"><div id="histBar" style="width:0%"></div></div>
+    <button id="syncBtn" class="accent big" onclick="cmd('sync')">Sincronizar (1º al oír · 2º al ver)</button>
+    <div class="grid4">
+      <button onclick="cmd('delayDelta',{value:-5})">-5 s</button>
+      <button onclick="cmd('delayDelta',{value:-0.5})">-0,5 s</button>
+      <button onclick="cmd('delayDelta',{value:0.5})">+0,5 s</button>
+      <button onclick="cmd('delayDelta',{value:5})">+5 s</button>
+    </div>
+    <div class="row" id="mixRow">
+      <button data-mix="radio" onclick="cmd('audioMix',{value:'radio'})">Solo radio</button>
+      <button data-mix="ambient" onclick="cmd('audioMix',{value:'ambient'})">Radio + estadio</button>
+      <button data-mix="tv" onclick="cmd('audioMix',{value:'tv'})">Solo tele</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <b>Emisora rápida</b>
+    <div class="row" id="presets"></div>
+  </div>
+
+  <div class="card" id="chCard" style="display:none">
+    <b>Canales de este partido</b>
+    <div id="channels" style="display:grid;gap:6px"></div>
+  </div>
+
+  <div class="card">
+    <b>Estabilidad y red (anti-tirones)</b>
+    <div class="row" id="bufRow">
+      <button data-buf="low" onclick="cmd('buffer',{value:'low'})">Buffer 5 s</button>
+      <button data-buf="balanced" onclick="cmd('buffer',{value:'balanced'})">Buffer 12 s</button>
+      <button data-buf="high" onclick="cmd('buffer',{value:'high'})">Buffer 22 s</button>
+    </div>
+    <div class="row">
+      <button id="afrBtn" onclick="cmd('toggleAfr')">Auto Frame Rate</button>
+      <button id="statsBtn" onclick="cmd('toggleStats')">Stats en TV</button>
+      <button id="rotBtn" class="pri" onclick="rotateGluetun()">🔄 Rotar Gluetun</button>
+    </div>
+    <div id="vpnBtns" class="row"></div>
+    <div id="netMsg" class="hint"></div>
+    <div id="statsBox" class="stats" style="display:none"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = v => Number(v || 0).toFixed(1).replace('.', ',');
+
+async function cmd(name, extra = {}) {
+  try {
+    const r = await fetch('/api/live/cmd', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cmd: name, ...extra})
+    });
+    const j = await r.json();
+    if (j.state) paint(j.state);
+    else refresh();
+  } catch (e) {
+    $('netMsg').textContent = 'No se puede conectar con el Fire TV.';
+  }
+}
+
+async function rotateGluetun() {
+  $('rotBtn').disabled = true;
+  $('netMsg').textContent = 'Reiniciando túnel VPN en Gluetun (tarda ~6 s)…';
+  try {
+    const j = await (await fetch('/api/vpn/gluetun/restart', {method: 'POST', body: '{}'})).json();
+    $('netMsg').textContent = j.ok ? ('Gluetun reconectado: ' + j.summary) : (j.error || 'No se pudo rotar Gluetun.');
+    refresh();
+  } catch (e) {
+    $('netMsg').textContent = 'Error hablando con la tele.';
+  } finally {
+    $('rotBtn').disabled = false;
+  }
+}
+
+async function selectVpn(id) {
+  $('netMsg').textContent = 'Cambiando perfil WireGuard…';
+  try {
+    const j = await (await fetch('/api/vpn/profiles/select', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
+    })).json();
+    $('netMsg').textContent = j.ok ? ('Conectado a ' + j.name) : ('Error: ' + j.error);
+    refresh();
+  } catch (e) {
+    $('netMsg').textContent = 'Error al cambiar perfil.';
+  }
+}
+
+let lastState = null;
+
+function paint(s) {
+  lastState = s;
+  $('livePill').textContent = s.playing ? 'En directo' : 'En espera';
+  $('livePill').className = 'pill ' + (s.playing ? 'live' : '');
+  $('title').textContent = s.playing ? (s.title || 'Reproduciendo') : 'Sin partido en pantalla';
+  const curCh = (s.channels || [])[s.channelIndex];
+  $('sub').textContent = curCh ? ('Canal ' + (s.channelIndex + 1) + '/' + s.channels.length + ': ' + curCh.n) : 'Abre un partido en la tele para controlarlo desde aquí.';
+  if (s.route) $('routeLine').textContent = 'Ruta actual: ' + s.route;
+
+  $('delayVal').textContent = fmt(s.delay) + ' s';
+  const pct = s.delay <= 0.1 ? 100 : Math.max(0, Math.min(100, Math.round((s.history / s.delay) * 100)));
+  $('histBar').style.width = pct + '%';
+  $('radioLine').textContent = '📻 ' + (s.radioName || 'Radio') + ' (' + (s.radioStatus || 'parada') + ') · historial guardado: ' + fmt(s.history) + ' s';
+  $('syncBtn').textContent = s.syncWaiting ? 'PULSA AHORA CUANDO LO VEAS EN LA TELE' : 'Sincronizar (1º al oír · 2º al ver)';
+
+  document.querySelectorAll('#mixRow button').forEach(b => b.classList.toggle('on', b.dataset.mix === s.audioMix));
+  document.querySelectorAll('#bufRow button').forEach(b => b.classList.toggle('on', b.dataset.buf === s.bufferProfile));
+  $('afrBtn').classList.toggle('on', !!s.afr);
+  $('afrBtn').textContent = 'AFR 50/60 Hz: ' + (s.afr ? 'ON' : 'OFF');
+  $('statsBtn').classList.toggle('on', !!s.showStats);
+
+  if (s.presets) {
+    $('presets').innerHTML = s.presets.map(p =>
+      '<button class="' + (p.url === s.radioUrl ? 'on' : '') + '" onclick="cmd(\'radio\',{name:' + JSON.stringify(p.name) + ',url:' + JSON.stringify(p.url) + '})">' + esc(p.name) + '</button>'
+    ).join('');
+  }
+
+  if (s.channels && s.channels.length > 0) {
+    $('chCard').style.display = '';
+    $('channels').innerHTML = s.channels.map(c =>
+      '<div class="item"><div class="t"><b>' + (c.i === s.channelIndex ? '▶ ' : '') + esc(c.n) + '</b><small>' + esc(c.g || '') + (c.q ? ' · ' + esc(c.q) : '') + '</small></div>' +
+      (c.i === s.channelIndex ? '<span class="pill ok">Viendo</span>' : '<button class="pri" onclick="cmd(\'channel\',{index:' + c.i + '})">Poner</button>') + '</div>'
+    ).join('');
+  } else {
+    $('chCard').style.display = 'none';
+  }
+
+  if (typeof s.hasGluetun !== 'undefined') $('rotBtn').style.display = s.hasGluetun ? '' : 'none';
+  if (s.vpnProfiles && s.vpnProfiles.length > 0) {
+    $('vpnBtns').innerHTML = s.vpnProfiles.map(v =>
+      '<button class="' + (v.active ? 'on' : '') + '" onclick="selectVpn(' + JSON.stringify(v.id) + ')">🔒 ' + esc(v.name) + '</button>'
+    ).join('');
+  }
+
+  if (s.playing && s.stats) {
+    const st = s.stats;
+    $('statsBox').style.display = '';
+    $('statsBox').textContent =
+      (st.w ? (st.w + '×' + st.h) : '—') + ' · ' + (st.fps ? st.fps.toFixed(1) + ' fps' : '—') + ' → ' + (st.hz ? Math.round(st.hz) + ' Hz' : '—') + '\n' +
+      'Códecs: ' + (st.vcodec || '—') + ' / ' + (st.acodec || '—') + (st.kbps ? (' · ' + st.kbps + ' kbps') : '') + '\n' +
+      'Buffer vídeo: ' + fmt(st.buf) + ' s · Red: ' + (st.route || s.route || '—');
+  } else {
+    $('statsBox').style.display = 'none';
+  }
+}
+
+async function refresh() {
+  try {
+    const j = await (await fetch('/api/live/state')).json();
+    paint(j);
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

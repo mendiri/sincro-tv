@@ -1,0 +1,102 @@
+package es.sincro.tv.player
+
+import es.sincro.tv.AudioMixMode
+import es.sincro.tv.BufferProfile
+import es.sincro.tv.data.Channel
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Bus de estado y control en directo entre [PlayerActivity] y el servidor web móvil (/mando).
+ * Permite ajustar el retardo, sincronizar, cambiar de emisora, cambiar de canal o rotar VPN desde el móvil.
+ */
+object PlayerStateBus {
+    data class Stats(
+        val width: Int = 0,
+        val height: Int = 0,
+        val fps: Float = 0f,
+        val displayHz: Float = 0f,
+        val videoCodec: String = "",
+        val audioCodec: String = "",
+        val bitrateKbps: Int = 0,
+        val bufferSec: Float = 0f,
+        val route: String = "",
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("w", width)
+            .put("h", height)
+            .put("fps", fps.toDouble())
+            .put("hz", displayHz.toDouble())
+            .put("vcodec", videoCodec)
+            .put("acodec", audioCodec)
+            .put("kbps", bitrateKbps)
+            .put("buf", bufferSec.toDouble())
+            .put("route", route)
+    }
+
+    data class Snapshot(
+        val playing: Boolean = false,
+        val title: String = "",
+        val channels: List<Channel> = emptyList(),
+        val channelIndex: Int = 0,
+        val radioName: String = "",
+        val radioUrl: String = "",
+        val radioStatus: String = "parada",
+        val delaySec: Float = 30f,
+        val historySec: Float = 0f,
+        val audioMix: AudioMixMode = AudioMixMode.RADIO_ONLY,
+        val bufferProfile: BufferProfile = BufferProfile.BALANCED,
+        val autoFrameRate: Boolean = true,
+        val showStats: Boolean = false,
+        val syncWaiting: Boolean = false,
+        val stats: Stats = Stats(),
+    ) {
+        fun toJson(): JSONObject {
+            val chArr = JSONArray()
+            channels.forEachIndexed { idx, c ->
+                chArr.put(
+                    JSONObject()
+                        .put("i", idx)
+                        .put("n", c.name)
+                        .put("g", c.group)
+                        .put("q", c.qualityBadge() ?: ""),
+                )
+            }
+            return JSONObject()
+                .put("playing", playing)
+                .put("title", title)
+                .put("channelIndex", channelIndex)
+                .put("channels", chArr)
+                .put("radioName", radioName)
+                .put("radioUrl", radioUrl)
+                .put("radioStatus", radioStatus)
+                .put("delay", delaySec.toDouble())
+                .put("history", historySec.toDouble())
+                .put("audioMix", audioMix.id)
+                .put("audioMixLabel", audioMix.label)
+                .put("bufferProfile", bufferProfile.id)
+                .put("afr", autoFrameRate)
+                .put("showStats", showStats)
+                .put("syncWaiting", syncWaiting)
+                .put("stats", stats.toJson())
+        }
+    }
+
+    interface Controller {
+        fun currentSnapshot(): Snapshot
+        fun adjustDelay(deltaSec: Float)
+        fun setDelayExact(sec: Float)
+        fun syncTap()
+        fun setAudioMix(mode: AudioMixMode)
+        fun selectChannel(index: Int)
+        fun switchRadio(name: String, url: String)
+        fun setBufferProfile(profile: BufferProfile)
+        fun toggleAfr()
+        fun toggleStats()
+        fun reloadVideoForNewNetwork()
+    }
+
+    @Volatile var controller: Controller? = null
+
+    fun snapshot(): Snapshot = controller?.currentSnapshot() ?: Snapshot(playing = false)
+}

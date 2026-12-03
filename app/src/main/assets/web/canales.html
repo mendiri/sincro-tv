@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sincro TV · Canales</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <style>
+    .st{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:8px 10px;cursor:pointer}
+    .st img{width:44px;height:30px;object-fit:contain;background:#fff;border-radius:6px;flex:none}
+    .st .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    #panel{position:fixed;inset:0;background:var(--bg) fixed;background-image:radial-gradient(circle at 40% 62%,rgba(255,201,174,.7),transparent 45%),radial-gradient(circle at 66% 40%,rgba(205,184,242,.6),transparent 42%),radial-gradient(circle at 92% 78%,rgba(185,217,246,.5),transparent 45%);z-index:30;overflow:auto;padding:14px 16px 44px}
+    #panel[hidden]{display:none}
+    .assigned .item{border-color:var(--focus);background:var(--card2)}
+  </style>
+</head>
+<body>
+<nav class="top">
+  <span class="brand">Sincro TV</span>
+  <a href="/mando">Mando</a>
+  <a href="/canales" class="on">Canales</a>
+  <a href="/">Ajustes</a>
+</nav>
+
+<main>
+  <div class="card">
+    <input id="f" placeholder="Buscar canal de Live Guide (ej. tve, dazn, movistar, sky)">
+    <div class="row" id="chips">
+      <button data-v="all" class="on">Todos</button>
+      <button data-v="sin">Sin asignar</button>
+      <button data-v="con">Asignados</button>
+      <button id="borrar" style="margin-left:auto">Borrar todo</button>
+      <button id="limpiar">Quitar otro país</button>
+      <button id="auto" class="pri">Autoasignar</button>
+    </div>
+    <div id="msg" class="warn"></div>
+  </div>
+  <div id="list" style="display:grid;gap:6px">
+    <p class="hint">Cargando los canales de Live Guide…</p>
+  </div>
+</main>
+
+<div id="panel" hidden>
+  <div style="max-width:600px;margin:0 auto;display:grid;gap:10px">
+    <div class="row"><button id="back">← Volver</button><h1 id="pt" style="flex:1;font-size:20px"></h1></div>
+    <h2>Asignados (en este orden se prueban; ←/→ en la tele)</h2>
+    <div id="asg" class="assigned" style="display:grid;gap:6px"></div>
+    <h2>Sugerencias de tu lista</h2>
+    <div id="sug" style="display:grid;gap:6px"><p class="hint">Buscando…</p></div>
+    <h2>Buscar en tu lista (SQLite FTS)</h2>
+    <input id="q" placeholder="Ej. tve 1, dazn laliga, movistar">
+    <div id="res" style="display:grid;gap:6px"></div>
+  </div>
+</div>
+
+<script>
+let all = [], mode = 'all', cur = null, assigned = [], sug = [], res = [];
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const norm = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+async function load(refresh) {
+  const j = await (await fetch('/api/estaciones' + (refresh ? '?refrescar=1' : ''))).json();
+  if (j.error) { $('list').innerHTML = '<p class="hint">Error: ' + esc(j.error) + '</p>'; return; }
+  all = j.lista || []; render();
+}
+
+function render() {
+  const f = norm($('f').value.trim());
+  const groups = {};
+  for (const s of all) {
+    if (f && !norm(s.n).includes(f)) continue;
+    if (mode === 'sin' && s.k > 0) continue;
+    if (mode === 'con' && s.k === 0) continue;
+    (groups[s.c] = groups[s.c] || []).push(s);
+  }
+  const done = all.filter(s => s.k > 0).length;
+  let h = '<p class="hint">' + all.length + ' canales de Live Guide · ' + done + ' emparejados</p>';
+  for (const c of Object.keys(groups)) {
+    h += '<h2>' + esc(c) + '</h2>';
+    for (const s of groups[c]) {
+      h += '<div class="st" data-r="' + esc(s.r) + '">' + (s.l ? '<img loading="lazy" src="' + esc(s.l) + '" alt="">' : '<img alt="">') +
+        '<span class="n">' + esc(s.n) + '</span><span class="pill' + (s.k ? ' ok' : '') + '">' + (s.k ? s.k + ' asignados' : 'sin asignar') + '</span></div>';
+    }
+  }
+  $('list').innerHTML = h;
+}
+
+$('list').addEventListener('click', e => { const d = e.target.closest('.st'); if (d) openStation(d.dataset.r); });
+$('f').addEventListener('input', render);
+$('chips').addEventListener('click', e => {
+  const b = e.target.closest('button[data-v]'); if (!b) return;
+  mode = b.dataset.v; document.querySelectorAll('#chips button[data-v]').forEach(x => x.classList.toggle('on', x === b)); render();
+});
+$('auto').addEventListener('click', async () => { await fetch('/api/autoasignar', {method: 'POST', body: '{}'}); poll(); });
+$('limpiar').addEventListener('click', async () => {
+  $('msg').textContent = 'Revisando…';
+  const j = await (await fetch('/api/limpiar', {method: 'POST', body: '{}'})).json();
+  $('msg').textContent = j.error ? ('Error: ' + j.error) : ('Quitados ' + j.quitados + ' canales de otro país en ' + j.canales + ' emisoras.');
+  load(false);
+});
+$('borrar').addEventListener('click', async () => {
+  if (!confirm('¿Borrar TODAS las asignaciones de canales?')) return;
+  await fetch('/api/borrartodo', {method: 'POST', body: '{}'});
+  $('msg').textContent = 'Asignaciones borradas.';
+  load(false);
+});
+
+async function poll() {
+  const j = await (await fetch('/api/progreso')).json();
+  if (j.corriendo) {
+    $('msg').textContent = j.total ? ('Autoasignando: ' + j.hechos + '/' + j.total + ' · ' + j.asignados + ' asignados.') : 'Preparando…';
+    $('auto').disabled = true;
+    setTimeout(poll, 1500);
+  } else {
+    $('auto').disabled = false;
+    if (j.error) $('msg').textContent = 'Error: ' + j.error;
+    else if (j.total) { $('msg').textContent = 'Listo: ' + j.asignados + ' asignados de ' + j.total + ' revisados.'; load(false); }
+  }
+}
+
+function itemHtml(c, i, kind) {
+  const isAsg = assigned.some(a => a.u === c.u);
+  const btns = kind === 'asg'
+    ? '<button data-a="up" data-i="' + i + '">↑</button><button data-a="down" data-i="' + i + '">↓</button><button data-a="del" data-i="' + i + '">✕</button>'
+    : (isAsg ? '<button disabled>✓</button>' : '<button class="pri" data-a="add" data-i="' + i + '">Añadir</button>');
+  return '<div class="item"><div class="t"><b>' + esc(c.n) + (c.q ? ' <span class="pill ok">' + esc(c.q) + '</span>' : '') + '</b><small>' +
+    esc(c.g || '') + (c.otro ? ' · <span class="warn">otro país</span>' : '') + '</small></div>' + btns + '</div>';
+}
+
+function paint() {
+  $('asg').innerHTML = assigned.length ? assigned.map((c, i) => itemHtml(c, i, 'asg')).join('') : '<p class="hint">Nada asignado todavía.</p>';
+  $('sug').innerHTML = sug.length ? sug.map((c, i) => itemHtml(c, i, 'sug')).join('') : '<p class="hint">Sin sugerencias automáticas. Usa el buscador.</p>';
+  $('res').innerHTML = res.map((c, i) => itemHtml(c, i, 'res')).join('');
+}
+
+async function save() {
+  await fetch('/api/asignar', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({s: cur, canales: assigned})});
+  const s = all.find(x => x.r === cur); if (s) s.k = assigned.length;
+}
+
+async function openStation(r) {
+  const st = all.find(x => x.r === r);
+  const n = st ? st.n : r;
+  cur = r; $('pt').textContent = n + (st && st.c ? ' · ' + st.c : ''); $('panel').hidden = false; $('q').value = ''; res = []; sug = [];
+  assigned = (await (await fetch('/api/asignados?s=' + encodeURIComponent(r))).json()).lista || [];
+  paint();
+  sug = (await (await fetch('/api/sugerir?n=' + encodeURIComponent(n) + '&c=' + encodeURIComponent(st ? st.c : ''))).json()).lista || [];
+  paint();
+}
+
+$('panel').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-a]'); if (!b) return;
+  const i = +b.dataset.i, a = b.dataset.a, sec = b.closest('#sug') ? sug : res;
+  if (a === 'add') assigned.push(sec[i]);
+  if (a === 'del') assigned.splice(i, 1);
+  if (a === 'up' && i > 0) [assigned[i-1], assigned[i]] = [assigned[i], assigned[i-1]];
+  if (a === 'down' && i < assigned.length - 1) [assigned[i+1], assigned[i]] = [assigned[i], assigned[i+1]];
+  paint(); await save();
+});
+
+$('back').addEventListener('click', () => { $('panel').hidden = true; render(); });
+let t = null;
+$('q').addEventListener('input', () => {
+  clearTimeout(t);
+  t = setTimeout(async () => {
+    const v = $('q').value.trim(); if (!v) { res = []; paint(); return; }
+    res = (await (await fetch('/api/buscar?q=' + encodeURIComponent(v))).json()).lista || []; paint();
+  }, 220);
+});
+
+load(false); poll();
+</script>
+</body>
+</html>

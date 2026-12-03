@@ -1,210 +1,420 @@
 package es.sincro.tv
 
-import android.app.Application
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
+import es.sincro.tv.data.Channel
+import es.sincro.tv.data.Follow
+import es.sincro.tv.data.LiveGuide
+import es.sincro.tv.data.Names
+import es.sincro.tv.data.Playlist
+import es.sincro.tv.data.SincroDb
 import okhttp3.OkHttpClient
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 
-class App : Application() {
-    lateinit var prefs: Prefs
-    lateinit var vpn: VpnController
-    val playlist by lazy { Playlist(filesDir, Updater.installedCode(this)) }
-    val radio by lazy { RadioPlayer(this) }
+const val COPE_URL = "https://net2-cope-rrcast.flumotion.com/cope/net2.mp3"
+const val OLD_DEFAULT_COUNTRIES = "16,2,19,17,4,18,1,44,61,10,33,35,60,21,22"
+const val OLD_COPE_URL = "https://flucast-b02-06.flumotion.com/cope/net1.mp3"
 
-    /** Arranca la radio de fondo (en silencio) si está activada. */
-    fun startRadio() {
-        if (prefs.radioOn && prefs.radioUrl.isNotBlank()) {
-            radio.setDelay(prefs.delay)
-            radio.start(prefs.radioUrl, Http.UA)
-        }
+enum class NetworkMode(val id: String, val label: String) {
+    AUTO("auto", "Automático (Gluetun → VPN Fire TV)"),
+    GLUETUN("gluetun", "Solo Raspberry (Gluetun)"),
+    WIREGUARD("wireguard", "Solo VPN en Fire TV"),
+    DIRECT("direct", "Directo sin VPN");
+
+    companion object {
+        fun fromId(id: String?): NetworkMode = values().firstOrNull { it.id == id } ?: AUTO
     }
-    var server: SetupServer? = null
+}
 
-    /** Se llama (en el hilo principal) cuando se guardan ajustes desde el móvil. */
-    var onConfigChanged: (() -> Unit)? = null
-    private val main = Handler(Looper.getMainLooper())
-    fun notifyConfigChanged() = main.post { onConfigChanged?.invoke() }
+enum class BufferProfile(
+    val id: String,
+    val label: String,
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val bufferForPlaybackMs: Int,
+    val bufferForPlaybackAfterRebufferMs: Int,
+) {
+    LOW("low", "Baja latencia (5 s)", 5_000, 15_000, 1_500, 2_500),
+    BALANCED("balanced", "Equilibrado (12 s)", 12_000, 30_000, 2_500, 4_000),
+    HIGH("high", "Anti-tirones (22 s)", 22_000, 50_000, 4_000, 6_000);
 
-    override fun onCreate() {
-        super.onCreate()
-        instance = this
-        prefs = Prefs(this)
-        vpn = VpnController(this)
+    companion object {
+        fun fromId(id: String?): BufferProfile = values().firstOrNull { it.id == id } ?: BALANCED
+    }
+}
+
+enum class AudioMixMode(val id: String, val label: String, val tvVolume: Float, val radioVolume: Float) {
+    RADIO_ONLY("radio", "Solo radio", 0f, 1f),
+    RADIO_AMBIENT("ambient", "Radio + estadio", 0.18f, 1f),
+    TV_ONLY("tv", "Solo tele", 1f, 0f);
+
+    fun next(): AudioMixMode = when (this) {
+        RADIO_ONLY -> RADIO_AMBIENT
+        RADIO_AMBIENT -> TV_ONLY
+        TV_ONLY -> RADIO_ONLY
     }
 
     companion object {
-        lateinit var instance: App
+        fun fromId(id: String?): AudioMixMode = values().firstOrNull { it.id == id } ?: RADIO_ONLY
+    }
+}
+
+data class RadioPreset(val id: String, val name: String, val url: String) {
+    companion object {
+        val BUILTIN = listOf(
+            RadioPreset("cope", "COPE Tiempo de Juego", COPE_URL),
+            RadioPreset("ser", "Cadena SER Carrusel", "https://playerservices.streamtheworld.com/api/livestream-redirect/CADENASER.mp3"),
+            RadioPreset("ondacero", "Onda Cero Radioestadio", "https://atres-live.ondacero.es/live/ondacero/bitrate_1.m3u8"),
+            RadioPreset("marca", "Radio Marca", "https://playerservices.streamtheworld.com/api/livestream-redirect/RADIOMARCA_NACIONAL.mp3"),
+            RadioPreset("rne", "RNE Tablero Deportivo", "https://d20quo4didcqmz.cloudfront.net/hls-live/rne_r1-madrid/master.m3u8"),
+        )
+    }
+}
+
+data class VpnProfile(
+    val id: String,
+    val name: String,
+    val country: String,
+    val conf: String,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("country", country)
+        .put("conf", conf)
+
+    companion object {
+        fun fromJson(o: JSONObject): VpnProfile? {
+            val conf = o.optString("conf")
+            if (conf.isBlank()) return null
+            val id = o.optString("id").ifBlank { "p_${conf.hashCode().toUInt()}" }
+            val name = o.optString("name").ifBlank { "Perfil WireGuard" }
+            val country = o.optString("country")
+            return VpnProfile(id, name, country, conf)
+        }
     }
 }
 
 object Http {
     const val UA = "VLC/3.0.20 LibVLC/3.0.20"
     /** Identificaciones de reproductor que se prueban con el proveedor, en este orden. */
-    val PLAYER_UAS = listOf(UA, "okhttp/4.12.0", "TiviMate/5.1.6 (Android 11)", "IPTVSmartersPlayer")
+    val PLAYER_UAS = listOf(UA, "TiviMate/5.1.6 (Android 11)", "okhttp/4.12.0", "IPTVSmartersPlayer")
     const val WEB_UA = "Mozilla/5.0 (Linux; Android 11; AFTKA) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+
     val client: OkHttpClient = OkHttpClient.Builder()
-        // Cada respuesta trae la hora del servidor: sirve para corregir el reloj si el del aparato va mal
-        .addNetworkInterceptor { chain -> chain.proceed(chain.request()).also { Clock.fromHttpDate(it.header("Date")) } }
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            chain.proceed(chain.request()).also { Clock.fromHttpDate(it.header("Date")) }
+        }
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 }
 
-const val COPE_URL = "https://net2-cope-rrcast.flumotion.com/cope/net2.mp3"
-const val OLD_DEFAULT_COUNTRIES = "16,2,19,17,4,18,1,44,61,10,33,35,60,21,22"
-const val OLD_COPE_URL = "https://flucast-b02-06.flumotion.com/cope/net1.mp3"
-
-class Prefs(ctx: Context) {
+class Prefs(ctx: Context, private val db: SincroDb) {
     private val sp = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
     private fun str(k: String, d: String = "") = sp.getString(k, d) ?: d
     private fun put(k: String, v: String) = sp.edit().putString(k, v).apply()
 
+    // PIN de sesión para proteger exportación de claves en red local
+    val sessionPin: String = "%04d".format(SecureRandom().nextInt(10000))
+
     var m3u: String get() = str("m3u"); set(v) = put("m3u", v)
     var wg: String get() = str("wg"); set(v) = put("wg", v)
-    var radioUrl: String get() = str("radio", COPE_URL).let { if (it == OLD_COPE_URL) COPE_URL else it }; set(v) = put("radio", v)
-    var radioName: String get() = str("radioName", "COPE Tiempo de Juego").let { if (it == "COPE") "COPE Tiempo de Juego" else it }; set(v) = put("radioName", v)
+
+    var radioUrl: String
+        get() = str("radio", COPE_URL).let { if (it == OLD_COPE_URL) COPE_URL else it }
+        set(v) = put("radio", v)
+    var radioName: String
+        get() = str("radioName", "COPE Tiempo de Juego").let { if (it == "COPE") "COPE Tiempo de Juego" else it }
+        set(v) = put("radioName", v)
+
     var team: String get() = str("team"); set(v) = put("team", v)
-    /** Países de Live Guide (códigos de la web; máximo 15). */
-    var countries: String get() = str("countries", LiveGuide.ALL_COUNTRIES).let { if (it == OLD_DEFAULT_COUNTRIES) LiveGuide.ALL_COUNTRIES else it }
+    var countries: String
+        get() = str("countries", LiveGuide.ALL_COUNTRIES).let { if (it == OLD_DEFAULT_COUNTRIES) LiveGuide.ALL_COUNTRIES else it }
         set(v) = put("countries", v)
-    /** Deportes que quieres ver (vacío = todos). */
     var sports: String get() = str("sports", ""); set(v) = put("sports", v)
-    /** Deportes vistos en la guía, para ofrecerlos en los ajustes. */
     var knownSports: String get() = str("knownSports", ""); set(v) = put("knownSports", v)
     var onlyTeams: Boolean get() = sp.getBoolean("onlyTeams", true); set(v) = sp.edit().putBoolean("onlyTeams", v).apply()
-    /** Ligas que sigues (una por línea, "Deporte: Liga"). */
     var leagues: String get() = str("leagues", Follow.DEFAULT_LEAGUES); set(v) = put("leagues", v)
 
-    init {
-        // Primera vez con esta versión: lo que sigues en Live Guide
-        if (!sp.getBoolean("followDefaults1", false)) {
-            sp.edit().putString("team", Follow.DEFAULT_TEAMS).putString("leagues", Follow.DEFAULT_LEAGUES)
-                .putBoolean("onlyTeams", true).putBoolean("followDefaults1", true).apply()
-        }
-    }
     /** "liveguide" o "futbolenlatv" */
     var guide: String get() = str("guide", "liveguide"); set(v) = put("guide", v)
     var delay: Float get() = sp.getFloat("delay", 30f); set(v) = sp.edit().putFloat("delay", v).apply()
-    var radioOn: Boolean get() = sp.getBoolean("radioOn", true); set(v) = sp.edit().putBoolean("radioOn", v).apply()
-    /** Proxy de la Raspberry (gluetun), "192.168.0.12:8888". */
-    var proxy: String get() = str("proxy"); set(v) = put("proxy", v)
-    /** Usar la Raspberry para lo de IPTV en vez de la VPN del Fire TV. */
-    var useProxy: Boolean get() = sp.getBoolean("useProxy", false); set(v) = sp.edit().putBoolean("useProxy", v).apply()
-    var lastOfferedUpdate: Int get() = sp.getInt("lastOfferedUpdate", 0); set(v) = sp.edit().putInt("lastOfferedUpdate", v).apply()
     var autoAdjust: Boolean get() = sp.getBoolean("autoAdjust", true); set(v) = sp.edit().putBoolean("autoAdjust", v).apply()
 
-    /**
-     * Asignaciones: canal de la guía -> uno o varios canales de tu lista, en orden.
-     * Se guardan en un fichero aparte (pueden ser muchas).
-     */
-    private val mapFile = java.io.File(ctx.filesDir, "asignaciones.json")
-    private var mapCache: JSONObject? = null
-
-    @Synchronized
-    private fun maps(): JSONObject {
-        mapCache?.let { return it }
-        val m = try { JSONObject(mapFile.readText()) } catch (e: Exception) {
-            // Versiones anteriores: estaban en los ajustes, uno por canal
-            try { JSONObject(str("maps", "{}")) } catch (e2: Exception) { JSONObject() }
+    /** Audio mix: radio solo, radio + ambiente estadio, o tele solo. */
+    var audioMixMode: AudioMixMode
+        get() {
+            val raw = str("audioMixMode")
+            if (raw.isNotBlank()) return AudioMixMode.fromId(raw)
+            return if (sp.getBoolean("radioOn", true)) AudioMixMode.RADIO_ONLY else AudioMixMode.TV_ONLY
         }
-        mapCache = m
-        return m
+        set(v) {
+            sp.edit()
+                .putString("audioMixMode", v.id)
+                .putBoolean("radioOn", v != AudioMixMode.TV_ONLY)
+                .apply()
+        }
+
+    var radioOn: Boolean
+        get() = audioMixMode != AudioMixMode.TV_ONLY
+        set(v) {
+            audioMixMode = if (v) AudioMixMode.RADIO_ONLY else AudioMixMode.TV_ONLY
+        }
+
+    var ambientVolume: Float
+        get() = sp.getFloat("ambientVolume", 0.18f).coerceIn(0.05f, 0.5f)
+        set(v) = sp.edit().putFloat("ambientVolume", v.coerceIn(0.05f, 0.5f)).apply()
+
+    /** Modo de red v2: AUTO, GLUETUN, WIREGUARD, DIRECT */
+    var networkMode: NetworkMode
+        get() {
+            val raw = str("networkMode")
+            if (raw.isNotBlank()) return NetworkMode.fromId(raw)
+            return if (sp.getBoolean("useProxy", false) && proxy.isNotBlank()) NetworkMode.AUTO else NetworkMode.WIREGUARD
+        }
+        set(v) {
+            sp.edit()
+                .putString("networkMode", v.id)
+                .putBoolean("useProxy", v == NetworkMode.AUTO || v == NetworkMode.GLUETUN)
+                .apply()
+        }
+
+    /** Proxy HTTP de Gluetun en la Raspberry, ej. "192.168.0.12:8888". */
+    var proxy: String get() = str("proxy"); set(v) = put("proxy", v)
+
+    /** Control Server HTTP de Gluetun, ej. "192.168.0.12:8000" (vacío = inferir mismo host:8000). */
+    var gluetunControl: String get() = str("gluetunControl"); set(v) = put("gluetunControl", v)
+    var gluetunApiKey: String get() = str("gluetunApiKey"); set(v) = put("gluetunApiKey", v)
+
+    var useProxy: Boolean
+        get() = networkMode == NetworkMode.AUTO || networkMode == NetworkMode.GLUETUN
+        set(v) {
+            networkMode = if (v) NetworkMode.AUTO else NetworkMode.WIREGUARD
+        }
+
+    /** Perfil de buffer de ExoPlayer. */
+    var bufferProfile: BufferProfile
+        get() = BufferProfile.fromId(str("bufferProfile", BufferProfile.BALANCED.id))
+        set(v) = put("bufferProfile", v.id)
+
+    /** Auto Frame Rate (50 Hz / 60 Hz) en Fire TV. */
+    var autoFrameRate: Boolean get() = sp.getBoolean("autoFrameRate", true); set(v) = sp.edit().putBoolean("autoFrameRate", v).apply()
+
+    /** Mostrar estadísticas técnicas en el reproductor. */
+    var showStats: Boolean get() = sp.getBoolean("showStats", false); set(v) = sp.edit().putBoolean("showStats", v).apply()
+
+    /** Formato preferido recordado por el reproductor ("ts" o "m3u8"). */
+    var preferredStreamExt: String get() = str("preferredStreamExt", ""); set(v) = put("preferredStreamExt", v)
+
+    /** Perfiles WireGuard múltiples. */
+    var activeVpnProfileId: String get() = str("activeVpnProfileId", ""); set(v) = put("activeVpnProfileId", v)
+
+    var requirePinForSecrets: Boolean get() = sp.getBoolean("requirePinForSecrets", true); set(v) = sp.edit().putBoolean("requirePinForSecrets", v).apply()
+
+    var lastOfferedUpdate: Int get() = sp.getInt("lastOfferedUpdate", 0); set(v) = sp.edit().putInt("lastOfferedUpdate", v).apply()
+
+    private val legacyMapFile = File(ctx.filesDir, "asignaciones.json")
+
+    init {
+        if (!sp.getBoolean("followDefaults1", false)) {
+            sp.edit()
+                .putString("team", Follow.DEFAULT_TEAMS)
+                .putString("leagues", Follow.DEFAULT_LEAGUES)
+                .putBoolean("onlyTeams", true)
+                .putBoolean("followDefaults1", true)
+                .apply()
+        }
+        migrateLegacyMappingsIfNeeded()
+        migrateSingleWgToProfilesIfNeeded()
     }
 
-    @Synchronized
-    private fun saveMaps(m: JSONObject) {
-        mapCache = m
-        try { mapFile.writeText(m.toString()) } catch (_: Exception) { }
+    private fun migrateLegacyMappingsIfNeeded() {
+        if (sp.getBoolean("migratedMapsSql", false)) return
+        val legacy = try {
+            if (legacyMapFile.exists()) JSONObject(legacyMapFile.readText())
+            else str("maps", "").takeIf { it.startsWith("{") }?.let { JSONObject(it) }
+        } catch (_: Exception) { null }
+        if (legacy != null && legacy.length() > 0) {
+            val bulk = LinkedHashMap<String, List<Channel>>()
+            val keys = legacy.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val list = parseChannelList(legacy.opt(k))
+                if (list.isNotEmpty()) bulk[k] = list
+            }
+            if (bulk.isNotEmpty()) db.setMappingsBulkRaw(bulk)
+        }
+        sp.edit().putBoolean("migratedMapsSql", true).apply()
     }
 
-    /**
-     * Clave del canal de la guía. Con código de Live Guide ("#2510") es única aunque el nombre
-     * se repita en varios países ("DAZN 1" de España ≠ "DAZN 1" de Francia).
-     */
-    fun mapKey(siteName: String) = if (siteName.startsWith("#")) siteName else "=" + java.text.Normalizer.normalize(siteName.lowercase().trim(), java.text.Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "").replace(Regex("[^a-z0-9+]+"), " ").trim()
+    private fun migrateSingleWgToProfilesIfNeeded() {
+        if (wg.isNotBlank() && vpnProfiles().isEmpty()) {
+            val name = extractWgCommentName(wg) ?: "Proton principal"
+            val p = VpnProfile("default", name, "", wg)
+            saveVpnProfiles(listOf(p))
+            activeVpnProfileId = p.id
+        }
+    }
 
-    private fun toList(v: Any?): List<Channel> = when (v) {
-        is org.json.JSONArray -> (0 until v.length()).mapNotNull { v.optJSONObject(it) }.map { Channel(it.optString("name"), it.optString("group"), it.optString("url")) }
-        is JSONObject -> listOf(Channel(v.optString("name"), v.optString("group"), v.optString("url")))
-        else -> emptyList()
-    }.filter { it.url.isNotBlank() && !Playlist.isHeader(it.name) }
+    fun vpnProfiles(): List<VpnProfile> {
+        val raw = str("vpnProfiles", "[]")
+        val list = try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { VpnProfile.fromJson(arr.getJSONObject(it)) }
+        } catch (_: Exception) { emptyList() }
+        if (list.isEmpty() && wg.isNotBlank()) {
+            return listOf(VpnProfile("default", extractWgCommentName(wg) ?: "Proton principal", "", wg))
+        }
+        return list
+    }
 
-    /** Todos los canales de tu lista asignados a un canal de la guía. */
+    fun saveVpnProfiles(list: List<VpnProfile>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        put("vpnProfiles", arr.toString())
+        val active = list.firstOrNull { it.id == activeVpnProfileId } ?: list.firstOrNull()
+        activeVpnProfileId = active?.id.orEmpty()
+        wg = active?.conf.orEmpty()
+    }
+
+    fun addOrUpdateVpnProfile(name: String, country: String, conf: String, id: String? = null): VpnProfile {
+        val cur = vpnProfiles().toMutableList()
+        val pid = id?.takeIf { it.isNotBlank() } ?: "p_${System.currentTimeMillis()}"
+        val cleanName = name.trim().ifBlank { extractWgCommentName(conf) ?: "Proton ${cur.size + 1}" }
+        val profile = VpnProfile(pid, cleanName, country.trim(), conf.trim())
+        val idx = cur.indexOfFirst { it.id == pid }
+        if (idx >= 0) cur[idx] = profile else cur += profile
+        activeVpnProfileId = profile.id
+        saveVpnProfiles(cur)
+        return profile
+    }
+
+    fun selectVpnProfile(id: String): VpnProfile? {
+        val list = vpnProfiles()
+        val found = list.firstOrNull { it.id == id } ?: return null
+        activeVpnProfileId = found.id
+        wg = found.conf
+        return found
+    }
+
+    fun deleteVpnProfile(id: String) {
+        val rest = vpnProfiles().filterNot { it.id == id }
+        saveVpnProfiles(rest)
+    }
+
+    fun activeVpnProfile(): VpnProfile? {
+        val list = vpnProfiles()
+        return list.firstOrNull { it.id == activeVpnProfileId } ?: list.firstOrNull()
+    }
+
+    /** Clave del canal de la guía: "#2510" o "=nombre normalizado". */
+    fun mapKey(siteName: String): String = mapKeyOf(siteName)
+
     fun mappings(siteName: String): List<Channel> {
-        val m = maps()
-        if (siteName.startsWith("#")) return toList(m.opt(siteName))
-        return toList(m.opt(mapKey(siteName))).ifEmpty { toList(m.opt(Names.key(siteName))) }
+        if (siteName.startsWith("#")) return db.getMappings(siteName)
+        return db.getMappings(mapKey(siteName)).ifEmpty { db.getMappings(Names.key(siteName)) }
     }
 
     fun mapping(siteName: String): Channel? = mappings(siteName).firstOrNull()
 
     fun setMappings(siteName: String, list: List<Channel>) {
-        val m = maps()
-        if (!siteName.startsWith("#")) m.remove(Names.key(siteName))
-        if (list.isEmpty()) m.remove(mapKey(siteName))
-        else m.put(mapKey(siteName), org.json.JSONArray(list.distinctBy { it.url }.map {
-            JSONObject().put("name", it.name).put("group", it.group).put("url", it.url)
-        }))
-        saveMaps(m)
+        if (!siteName.startsWith("#")) db.removeMapping(Names.key(siteName))
+        db.setMappings(mapKey(siteName), list)
     }
 
-    /** Muchas asignaciones de golpe, guardando una sola vez. */
     fun setMappingsBulk(all: Map<String, List<Channel>>) {
         if (all.isEmpty()) return
-        val m = maps()
-        for ((site, list) in all) {
-            m.put(mapKey(site), org.json.JSONArray(list.distinctBy { it.url }.map {
-                JSONObject().put("name", it.name).put("group", it.group).put("url", it.url)
-            }))
-        }
-        saveMaps(m)
+        db.setMappingsBulkRaw(all.mapKeys { mapKey(it.key) })
     }
 
-    /** Elegido a mano en la tele: pasa a ser el primero. */
-    fun setMapping(siteName: String, ch: Channel) = setMappings(siteName, listOf(ch) + mappings(siteName).filter { it.url != ch.url })
+    fun setMapping(siteName: String, ch: Channel) =
+        setMappings(siteName, listOf(ch) + mappings(siteName).filter { it.url != ch.url })
 
-    /** Elegido automáticamente y comprobado que funciona: solo si no había nada asignado. */
-    fun rememberIfEmpty(siteName: String, ch: Channel) { if (mappings(siteName).isEmpty()) setMappings(siteName, listOf(ch)) }
+    fun rememberIfEmpty(siteName: String, ch: Channel) {
+        if (mappings(siteName).isEmpty()) setMappings(siteName, listOf(ch))
+    }
 
-    fun clearMappings() = saveMaps(JSONObject())
+    fun clearMappings() = db.clearMappings()
 
-    // ---------- Copia de la configuración (exportar / importar) ----------
+    fun mappingCount(): Int = db.mappingCount()
 
-    /**
-     * Toda la configuración en un JSON, para llevarla a otro dispositivo.
-     * Con [includeSecrets] incluye la lista IPTV (con usuario y contraseña) y la clave de la VPN.
-     */
+    // ---------- Copia de seguridad (compatible v1 y v2) ----------
+
     fun exportJson(includeSecrets: Boolean, appVersion: String): JSONObject {
         val c = JSONObject()
-        if (includeSecrets) c.put("m3u", m3u).put("wg", wg)
-        c.put("radio", radioUrl).put("radioName", radioName).put("delay", delay.toDouble())
-            .put("radioOn", radioOn).put("autoAdjust", autoAdjust)
-            .put("team", team).put("leagues", leagues).put("sports", sports).put("knownSports", knownSports)
-            .put("onlyTeams", onlyTeams).put("countries", countries).put("guide", guide)
-            .put("proxy", proxy).put("useProxy", useProxy)
-        return JSONObject().put("app", "sincro-tv").put("formato", 1).put("version", appVersion)
-            .put("conSecretos", includeSecrets).put("ajustes", c).put("asignaciones", maps())
+        if (includeSecrets) {
+            c.put("m3u", m3u)
+            c.put("wg", wg)
+            c.put("gluetunApiKey", gluetunApiKey)
+            val profilesArr = JSONArray()
+            vpnProfiles().forEach { profilesArr.put(it.toJson()) }
+            c.put("vpnProfiles", profilesArr)
+            c.put("activeVpnProfileId", activeVpnProfileId)
+        }
+        c.put("radio", radioUrl)
+            .put("radioName", radioName)
+            .put("delay", delay.toDouble())
+            .put("radioOn", radioOn)
+            .put("audioMixMode", audioMixMode.id)
+            .put("ambientVolume", ambientVolume.toDouble())
+            .put("autoAdjust", autoAdjust)
+            .put("team", team)
+            .put("leagues", leagues)
+            .put("sports", sports)
+            .put("knownSports", knownSports)
+            .put("onlyTeams", onlyTeams)
+            .put("countries", countries)
+            .put("guide", guide)
+            .put("proxy", proxy)
+            .put("useProxy", useProxy)
+            .put("networkMode", networkMode.id)
+            .put("gluetunControl", gluetunControl)
+            .put("bufferProfile", bufferProfile.id)
+            .put("autoFrameRate", autoFrameRate)
+            .put("showStats", showStats)
+        return JSONObject()
+            .put("app", "sincro-tv")
+            .put("formato", 2)
+            .put("version", appVersion)
+            .put("conSecretos", includeSecrets)
+            .put("ajustes", c)
+            .put("asignaciones", db.exportMappingsJson())
     }
 
-    /** Carga una copia exportada. Devuelve qué se ha importado, en palabras. */
     fun importJson(o: JSONObject): List<String> {
         require(o.optString("app") == "sincro-tv") { "este fichero no es una copia de Sincro TV" }
         val c = o.optJSONObject("ajustes") ?: JSONObject()
         val done = mutableListOf<String>()
         fun has(k: String) = c.has(k) && !c.isNull(k)
+
         if (has("m3u") && c.optString("m3u").isNotBlank()) { m3u = c.optString("m3u"); done += "lista de canales" }
-        if (has("wg") && c.optString("wg").isNotBlank()) { wg = c.optString("wg"); done += "VPN de Proton" }
+        if (has("vpnProfiles")) {
+            val arr = c.optJSONArray("vpnProfiles")
+            if (arr != null && arr.length() > 0) {
+                val parsed = (0 until arr.length()).mapNotNull { VpnProfile.fromJson(arr.getJSONObject(it)) }
+                if (parsed.isNotEmpty()) {
+                    activeVpnProfileId = c.optString("activeVpnProfileId", parsed.first().id)
+                    saveVpnProfiles(parsed)
+                    done += "${parsed.size} perfil(es) VPN"
+                }
+            }
+        } else if (has("wg") && c.optString("wg").isNotBlank()) {
+            addOrUpdateVpnProfile(extractWgCommentName(c.optString("wg")) ?: "Proton importado", "", c.optString("wg"), id = "default")
+            done += "VPN de Proton"
+        }
         if (has("radio")) { radioUrl = c.optString("radio"); radioName = c.optString("radioName", radioName); done += "emisora" }
         if (has("delay")) { delay = c.optDouble("delay", delay.toDouble()).toFloat(); done += "retardo de la radio" }
-        if (has("radioOn")) radioOn = c.optBoolean("radioOn", radioOn)
+        if (has("audioMixMode")) audioMixMode = AudioMixMode.fromId(c.optString("audioMixMode"))
+        else if (has("radioOn")) radioOn = c.optBoolean("radioOn", radioOn)
+        if (has("ambientVolume")) ambientVolume = c.optDouble("ambientVolume", 0.18).toFloat()
         if (has("autoAdjust")) autoAdjust = c.optBoolean("autoAdjust", autoAdjust)
         if (has("team")) team = c.optString("team")
         if (has("leagues")) leagues = c.optString("leagues")
@@ -214,13 +424,69 @@ class Prefs(ctx: Context) {
         if (has("onlyTeams")) onlyTeams = c.optBoolean("onlyTeams", onlyTeams)
         if (has("countries")) { countries = c.optString("countries"); done += "países" }
         if (has("guide")) guide = c.optString("guide")
-        if (has("proxy")) { proxy = c.optString("proxy"); useProxy = c.optBoolean("useProxy", false) && proxy.isNotBlank(); done += "Raspberry" }
-        o.optJSONObject("asignaciones")?.let { saveMaps(it); done += "${it.length()} asignaciones de canales" }
-        // Lo que sigues ya viene en la copia: que no lo pisen los valores por defecto
+        if (has("proxy")) {
+            proxy = c.optString("proxy")
+            if (has("gluetunControl")) gluetunControl = c.optString("gluetunControl")
+            if (has("gluetunApiKey")) gluetunApiKey = c.optString("gluetunApiKey")
+            if (has("networkMode")) networkMode = NetworkMode.fromId(c.optString("networkMode"))
+            else useProxy = c.optBoolean("useProxy", false) && proxy.isNotBlank()
+            done += "Raspberry/Gluetun"
+        } else if (has("networkMode")) {
+            networkMode = NetworkMode.fromId(c.optString("networkMode"))
+        }
+        if (has("bufferProfile")) bufferProfile = BufferProfile.fromId(c.optString("bufferProfile"))
+        if (has("autoFrameRate")) autoFrameRate = c.optBoolean("autoFrameRate", true)
+        if (has("showStats")) showStats = c.optBoolean("showStats", false)
+
+        o.optJSONObject("asignaciones")?.let { asg ->
+            val bulk = LinkedHashMap<String, List<Channel>>()
+            val keys = asg.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val list = parseChannelList(asg.opt(k))
+                if (list.isNotEmpty()) bulk[k] = list
+            }
+            db.clearMappings()
+            db.setMappingsBulkRaw(bulk)
+            done += "${bulk.size} asignaciones de canales"
+        }
         sp.edit().putBoolean("followDefaults1", true).apply()
         return done
     }
-    fun mappingCount() = maps().length()
+
+    companion object {
+        fun mapKeyOf(siteName: String): String =
+            if (siteName.startsWith("#")) siteName
+            else "=" + java.text.Normalizer.normalize(siteName.lowercase().trim(), java.text.Normalizer.Form.NFD)
+                .replace(Regex("\\p{M}+"), "")
+                .replace(Regex("[^a-z0-9+]+"), " ")
+                .trim()
+
+        fun parseChannelList(v: Any?): List<Channel> = when (v) {
+            is JSONArray -> (0 until v.length()).mapNotNull { v.optJSONObject(it) }
+                .map { Channel(it.optString("name"), it.optString("group"), it.optString("url")) }
+            is JSONObject -> listOf(Channel(v.optString("name"), v.optString("group"), v.optString("url")))
+            else -> emptyList()
+        }.filter { it.url.isNotBlank() && !Playlist.isHeader(it.name) }
+
+        fun extractWgCommentName(conf: String): String? {
+            // Busca comentario típico de Proton: "# FR#465" o "# ES#12"
+            val m = Regex("(?m)^\\s*#\\s*([A-Z]{2}#[0-9A-Za-z-]+)").find(conf)
+            if (m != null) return "Proton ${m.groupValues[1]}"
+            val ep = Regex("(?im)^\\s*Endpoint\\s*=\\s*([^:\\s]+)").find(conf)?.groupValues?.get(1)
+            return ep?.let { "WireGuard ($it)" }
+        }
+    }
+}
+
+fun writeAtomic(file: File, text: String) {
+    file.parentFile?.mkdirs()
+    val tmp = File(file.parentFile, file.name + ".tmp")
+    tmp.writeText(text)
+    if (!tmp.renameTo(file)) {
+        file.writeText(text)
+        tmp.delete()
+    }
 }
 
 fun lanAddress(): String? = try {
@@ -228,7 +494,7 @@ fun lanAddress(): String? = try {
         .filter { it.isUp && !it.isLoopback && !it.name.startsWith("tun") && !it.name.startsWith("wg") }
         .flatMap { it.inetAddresses.toList() }
         .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
-} catch (e: Exception) { null }
+} catch (_: Exception) { null }
 
 fun fmtSec(v: Float): String = String.format(java.util.Locale("es", "ES"), "%.1f", v)
 
@@ -254,20 +520,22 @@ object Clock {
         val server = try {
             java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
                 .apply { timeZone = java.util.TimeZone.getTimeZone("GMT") }.parse(h)?.time
-        } catch (e: Exception) { null } ?: return
+        } catch (_: Exception) { null } ?: return
         val diff = server - System.currentTimeMillis()
-        // Diferencias pequeñas (latencia, segundos) no cuentan
         offsetMs = if (kotlin.math.abs(diff) > 120_000) diff else 0
         known = true
     }
 
     val wrong get() = kotlin.math.abs(offsetMs) > 120_000
 
-    /** "va 1 día y 2 h por detrás" */
     fun describe(): String {
-        val m = (kotlin.math.abs(offsetMs) + 30_000) / 60_000 // redondeado al minuto
+        val m = (kotlin.math.abs(offsetMs) + 30_000) / 60_000
         val d = m / 1440; val h = (m % 1440) / 60; val mm = m % 60
-        val parts = buildList { if (d > 0) add("$d día" + if (d > 1) "s" else ""); if (h > 0) add("$h h"); if (d == 0L && mm > 0) add("$mm min") }
+        val parts = buildList {
+            if (d > 0) add("$d día" + if (d > 1) "s" else "")
+            if (h > 0) add("$h h")
+            if (d == 0L && mm > 0) add("$mm min")
+        }
         return "va " + parts.joinToString(" y ") + if (offsetMs > 0) " por detrás" else " por delante"
     }
 }

@@ -10,8 +10,8 @@ android {
         applicationId = "es.sincro.tv"
         minSdk = 22
         targetSdk = 34
-        versionCode = 27
-        versionName = "1.26"
+        versionCode = 28
+        versionName = "2.0.0"
     }
     // Firma: en GitHub Actions viene de los secretos del repositorio; en local, de app/sincro.keystore (no se sube)
     signingConfigs {
@@ -35,7 +35,17 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions { jvmTarget = "17" }
-    testOptions { unitTests.all { it.environment("LIVE", System.getenv("LIVE") ?: "0"); System.getenv("COUNTRIES")?.let { c -> it.environment("COUNTRIES", c) }; listOf("CANALES_CSV", "ST_CACHE", "REPORT").forEach { k -> System.getenv(k)?.let { v -> it.environment(k, v) } }; it.maxHeapSize = "3g"; it.testLogging { showStandardStreams = true } } }
+    testOptions {
+        unitTests.all {
+            it.environment("LIVE", System.getenv("LIVE") ?: "0")
+            System.getenv("COUNTRIES")?.let { c -> it.environment("COUNTRIES", c) }
+            listOf("CANALES_CSV", "ST_CACHE", "REPORT").forEach { k ->
+                System.getenv(k)?.let { v -> it.environment(k, v) }
+            }
+            it.maxHeapSize = "3g"
+            it.testLogging { showStandardStreams = true }
+        }
+    }
     lint { checkOnly += setOf("NewApi", "InlinedApi"); abortOnError = false; checkDependencies = false }
     packaging { jniLibs { useLegacyPackaging = true } }
 }
@@ -44,6 +54,8 @@ dependencies {
     val media3 = "1.4.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3")
+    implementation("androidx.media3:media3-extractor:$media3")
     implementation("androidx.media3:media3-ui:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("androidx.recyclerview:recyclerview:1.3.2")

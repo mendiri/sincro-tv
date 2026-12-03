@@ -3,6 +3,7 @@ package es.sincro.tv
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,22 +11,41 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.OptIn
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import es.sincro.tv.Ui.dp
-import es.sincro.tv.Ui.text
+import es.sincro.tv.data.Channel
+import es.sincro.tv.net.GluetunClient
+import es.sincro.tv.net.Net
+import es.sincro.tv.player.DelayAudioProcessor
+import es.sincro.tv.player.PlayerStateBus
+import es.sincro.tv.player.VideoConfig
+import es.sincro.tv.ui.Ui
+import es.sincro.tv.ui.Ui.badge
+import es.sincro.tv.ui.Ui.button
+import es.sincro.tv.ui.Ui.dp
+import es.sincro.tv.ui.Ui.hbox
+import es.sincro.tv.ui.Ui.lp
+import es.sincro.tv.ui.Ui.margins
+import es.sincro.tv.ui.Ui.text
+import es.sincro.tv.ui.Ui.vbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -34,39 +54,70 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
- * Pantalla completa: el canal con su imagen y la radio retrasada sonando por la tele.
- * Mando: ←/→ cambiar de canal · ↑/↓ ±0,5 s · ⏪/⏩ ±5 s · OK dos veces = sincronizar · ▶❚❚ o menú = sonido de la tele / radio.
+ * Reproductor IPTV + Radio sincronizada v2.0 (optimizado para Fire TV Stick 4K Max):
+ * - Buffer configurable (DefaultLoadControl) y extractores MPEG-TS robustos.
+ * - Auto Frame Rate 50 Hz / 60 Hz automático.
+ * - 3 modos de audio: Solo radio / Radio + ambiente estadio / Solo tele.
+ * - Cajón lateral interactivo (MENU o mantener OK): selector directo de canales, emisoras, buffer, AFR, stats y rotar VPN/Gluetun.
+ * - Conectado al PlayerStateBus para control total desde el móvil (/mando).
  */
 @OptIn(UnstableApi::class)
-class PlayerActivity : Activity() {
+class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private val app get() = App.instance
     private val prefs get() = app.prefs
     private val scope = MainScope()
     private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var playerView: PlayerView
-    private lateinit var overlay: TextView
     private lateinit var center: TextView
+    private lateinit var overlayBox: LinearLayout
+    private lateinit var overlayTitle: TextView
+    private lateinit var overlayChan: TextView
+    private lateinit var overlayBadge: TextView
+    private lateinit var overlayRadio: TextView
+    private lateinit var radioBar: ProgressBar
+    private lateinit var overlayNote: TextView
+    private lateinit var overlayKeys: TextView
+    private lateinit var statsView: TextView
+    private lateinit var drawerScroll: ScrollView
+    private lateinit var drawerContent: LinearLayout
+
     private var video: ExoPlayer? = null
 
     private lateinit var title: String
     private var chans = listOf<Channel>()
-    private var sites = listOf<String>()      // claves ("#código" o nombre)
-    private var siteNames = listOf<String>()  // nombres para enseñar
+    private var sites = listOf<String>()
+    private var siteNames = listOf<String>()
     private var chIdx = 0
     private var autoPicked = false
+
     private var candidates = listOf<String>()
     private var current = 0
     private var attempts = 0
     private val errors = mutableListOf<String>()
-    private var stallStart = 0L
+
+    // Tracking preciso de pausas/cortes (incluso con reconexión) para compensar la radio
+    private var stallStartWallMs = 0L
     private var wasReady = false
     private var syncStart = 0L
     private var released = false
+    private var pausedByLifecycle = false
+
+    // Métricas técnicas en tiempo real
+    private var vidW = 0
+    private var vidH = 0
+    private var vidFps = 0f
+    private var vidCodec = ""
+    private var audCodec = ""
+    private var vidBitrateKbps = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // Libera el índice de canales de RAM para evitar pausas de GC durante el vídeo
+        app.playlist.trimMemory()
+
         title = intent.getStringExtra("title").orEmpty()
         val urls = intent.getStringArrayListExtra("urls").orEmpty()
         val names = intent.getStringArrayListExtra("names").orEmpty()
@@ -75,10 +126,34 @@ class PlayerActivity : Activity() {
         sites = intent.getStringArrayListExtra("sites").orEmpty()
         siteNames = intent.getStringArrayListExtra("siteNames") ?: sites
         autoPicked = intent.getBooleanExtra("auto", false)
-        val chName = chans.firstOrNull()?.name.orEmpty()
-        candidates = variantsOf(chans.firstOrNull()?.url.orEmpty())
+        candidates = VideoConfig.variantsOf(chans.firstOrNull()?.url.orEmpty(), prefs.preferredStreamExt)
 
+        buildUi()
+        PlayerStateBus.controller = this
+
+        showOverlay(
+            if (autoPicked && chans.size > 1) "Elegido automáticamente · ←/→ para ver los otros ${chans.size - 1} canales" else null,
+            long = true,
+        )
+
+        scope.launch {
+            if (prefs.networkMode != NetworkMode.DIRECT) {
+                center.text = if (prefs.networkMode in setOf(NetworkMode.AUTO, NetworkMode.GLUETUN)) {
+                    "Verificando ruta Gluetun / VPN…"
+                } else {
+                    "Conectando VPN…"
+                }
+                withContext(Dispatchers.IO) { runCatching { Net.prepare(app, forceCheck = false) } }
+            }
+            if (released) return@launch
+            startVideo()
+            applyAudioMix()
+        }
+    }
+
+    private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()) }
+
         playerView = PlayerView(this).apply {
             useController = false
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -86,69 +161,105 @@ class PlayerActivity : Activity() {
         }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
-        // Sobre el vídeo (fondo negro): texto blanco con sombra
         center = text(22f, color = 0xFFFFFFFF.toInt()).apply {
-            gravity = Gravity.CENTER; text = "Conectando…"; setPadding(dp(48), 0, dp(48), 0)
+            gravity = Gravity.CENTER
+            text = "Conectando…"
+            setPadding(dp(48), 0, dp(48), 0)
             setShadowLayer(8f, 0f, 2f, 0xCC000000.toInt())
         }
         root.addView(center, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
 
-        overlay = text(18f).apply {
+        // Panel flotante de estadísticas técnicas (arriba a la derecha)
+        statsView = text(13f, color = 0xFFF5F3F8.toInt(), mono = true).apply {
+            setBackgroundResource(R.drawable.stats_bg)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setLineSpacing(0f, 1.25f)
+            visibility = if (prefs.showStats) View.VISIBLE else View.GONE
+        }
+        root.addView(
+            statsView,
+            FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+                setMargins(0, dp(24), dp(36), 0)
+            },
+        )
+
+        // OSD inferior (estética Inicio)
+        overlayBox = vbox().apply {
             setBackgroundResource(R.drawable.overlay_bg)
-            setPadding(dp(20), dp(14), dp(20), dp(14))
-            setLineSpacing(0f, 1.2f)
+            setPadding(dp(22), dp(14), dp(22), dp(14))
         }
-        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
-            setMargins(dp(48), 0, dp(48), dp(32))
-        })
+        overlayNote = text(15f, Ui.ACCENT, bold = true).apply { visibility = View.GONE; setPadding(0, 0, 0, dp(6)) }
+        overlayTitle = text(19f, Ui.FG, bold = true)
+
+        val chanRow = hbox().apply { setPadding(0, dp(4), 0, dp(6)) }
+        overlayChan = text(16f, Ui.FG)
+        overlayBadge = badge("", Ui.ACCENT).apply { visibility = View.GONE }
+        chanRow.addView(overlayChan, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        chanRow.addView(overlayBadge.margins(l = dp(10)))
+
+        overlayRadio = text(15f, Ui.MUTED)
+        radioBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressDrawable = GradientDrawable().apply {
+                setColor(Ui.ACCENT)
+                cornerRadius = dp(4).toFloat()
+            }
+        }
+        overlayKeys = text(12.5f, Ui.MUTED).apply { setPadding(0, dp(8), 0, 0) }
+
+        overlayBox.addView(overlayNote)
+        overlayBox.addView(overlayTitle)
+        overlayBox.addView(chanRow)
+        overlayBox.addView(overlayRadio)
+        overlayBox.addView(radioBar, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)).apply { setMargins(0, dp(5), 0, 0) })
+        overlayBox.addView(overlayKeys)
+
+        root.addView(
+            overlayBox,
+            FrameLayout.LayoutParams(dp(720), -2, Gravity.BOTTOM or Gravity.START).apply {
+                setMargins(dp(44), 0, dp(44), dp(28))
+            },
+        )
+
+        // Cajón lateral de controles (MENU o mantener OK)
+        drawerContent = vbox().apply { setPadding(dp(20), dp(22), dp(20), dp(28)) }
+        drawerScroll = ScrollView(this).apply {
+            setBackgroundResource(R.drawable.drawer_bg)
+            visibility = View.GONE
+            addView(drawerContent)
+        }
+        root.addView(drawerScroll, FrameLayout.LayoutParams(dp(400), -1, Gravity.END))
+
         setContentView(root)
-
-        showOverlay("$title\n$chName" + if (autoPicked) "\n(elegido automáticamente; ←/→ para ver los otros ${chans.size - 1} canales del partido)" else "", long = true)
-        scope.launch {
-            // Por la Raspberry (si está activada y responde) o por la VPN del Fire TV
-            if (!Net.viaRaspberry && (app.prefs.useProxy || app.vpn.isConfigured())) {
-                center.text = if (app.prefs.useProxy) "Conectando con la Raspberry…" else "Conectando la VPN…"
-                withContext(Dispatchers.IO) { runCatching { Net.prepare(app) } }
-            }
-            if (released) return@launch
-            startVideo()
-            if (prefs.radioOn) {
-                app.startRadio()
-                app.radio.setAudible(true)
-            }
-        }
     }
 
-    // ---------- Imagen ----------
-
-    /** Variantes de la dirección del canal que se prueban si una falla. */
-    private fun variantsOf(url: String): List<String> {
-        val out = linkedSetOf(url)
-        val m = Regex("^(https?://[^/]+)/(?:live/)?([^/]+)/([^/]+)/(\\d+)(?:\\.(ts|m3u8))?$").find(url)
-        if (m != null) {
-            val (host, u, p, id) = m.destructured
-            out += "$host/live/$u/$p/$id.m3u8"
-            out += "$host/live/$u/$p/$id.ts"
-            out += "$host/$u/$p/$id"
-        }
-        for (v in out.toList()) {
-            out += if (v.startsWith("https://")) "http://" + v.removePrefix("https://") else "https://" + v.removePrefix("http://")
-        }
-        return out.toList()
-    }
+    // ---------- Motor de vídeo ----------
 
     private val loadTimeout = Runnable { fail("el canal no responde") }
 
+    private val statsTicker = object : Runnable {
+        override fun run() {
+            if (released) return
+            if (prefs.showStats) {
+                statsView.visibility = View.VISIBLE
+                statsView.text = formatStatsText()
+            } else {
+                statsView.visibility = View.GONE
+            }
+            if (overlayBox.visibility == View.VISIBLE && prefs.audioMixMode != AudioMixMode.TV_ONLY) {
+                refreshRadioBar()
+            }
+            ui.postDelayed(this, 1000)
+        }
+    }
+
     private fun startVideo() {
-        // Los canales salen por la Raspberry o por la VPN del Fire TV (Net decide)
-        val http = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(Net.iptvClient())
-            .setUserAgent(app.playlist.userAgent)
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(http))
-            .build()
+        video?.release()
+        val player = VideoConfig.buildExoPlayer(this, prefs.bufferProfile, app.playlist.userAgent)
         video = player
         playerView.player = player
-        player.volume = if (prefs.radioOn) 0f else 1f
+        player.volume = tvVolumeForCurrentMix()
+
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 when (state) {
@@ -156,121 +267,163 @@ class PlayerActivity : Activity() {
                         ui.removeCallbacks(loadTimeout)
                         center.visibility = View.GONE
                         attempts = 0
-                        // Funciona: se recuerda para la próxima vez
+                        // Recordar extensión que funciona y asignación
+                        val okUrl = candidates.getOrNull(current).orEmpty()
+                        val ext = VideoConfig.detectExt(okUrl)
+                        if (ext.isNotBlank()) prefs.preferredStreamExt = ext
                         sites.getOrNull(chIdx)?.takeIf { it.isNotBlank() }?.let { prefs.rememberIfEmpty(it, chans[chIdx]) }
-                        if (stallStart > 0) {
-                            val stalled = (SystemClock.elapsedRealtime() - stallStart) / 1000f
-                            stallStart = 0
-                            // Si la imagen se para, el directo de la tele se atrasa: atrasamos la radio lo mismo
-                            if (stalled >= 0.5f && prefs.autoAdjust && prefs.radioOn) {
-                                changeDelay(stalled, "La imagen se ha parado ${fmtSec(stalled)} s: retraso la radio lo mismo")
+
+                        // Compensación automática de cortes (incluye reconexiones)
+                        if (stallStartWallMs > 0L) {
+                            val stalled = (SystemClock.elapsedRealtime() - stallStartWallMs) / 1000f
+                            stallStartWallMs = 0L
+                            if (stalled >= 0.6f && prefs.autoAdjust && prefs.audioMixMode != AudioMixMode.TV_ONLY) {
+                                changeDelay(stalled, "Corte de ${fmtSec(stalled)} s: radio reajustada automáticamente")
                             }
                         }
                         wasReady = true
                     }
-                    Player.STATE_BUFFERING -> if (wasReady && stallStart == 0L) stallStart = SystemClock.elapsedRealtime()
+                    Player.STATE_BUFFERING -> {
+                        if (wasReady && stallStartWallMs == 0L) {
+                            stallStartWallMs = SystemClock.elapsedRealtime()
+                        }
+                    }
                     Player.STATE_ENDED -> fail("el canal ha dejado de emitir")
                     else -> {}
                 }
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                vidW = videoSize.width
+                vidH = videoSize.height
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                for (g in tracks.groups) {
+                    if (!g.isSelected) continue
+                    for (i in 0 until g.length) {
+                        if (!g.isTrackSelected(i)) continue
+                        val f = g.getTrackFormat(i)
+                        if (f.sampleMimeType?.startsWith("video/") == true) {
+                            if (f.frameRate != Format.NO_VALUE.toFloat() && f.frameRate > 1f) {
+                                vidFps = f.frameRate
+                                if (prefs.autoFrameRate) VideoConfig.applyAutoFrameRate(this@PlayerActivity, vidFps)
+                            }
+                            vidCodec = (f.sampleMimeType ?: "").removePrefix("video/")
+                            if (f.bitrate > 0) vidBitrateKbps = f.bitrate / 1000
+                        } else if (f.sampleMimeType?.startsWith("audio/") == true) {
+                            audCodec = (f.sampleMimeType ?: "").removePrefix("audio/")
+                        }
+                    }
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val code = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                fail(if (code != null) "el servidor responde $code" else error.errorCodeName.removePrefix("ERROR_CODE_").lowercase())
+                fail(if (code != null) "HTTP $code" else error.errorCodeName.removePrefix("ERROR_CODE_").lowercase())
             }
         })
+
+        ui.removeCallbacks(statsTicker)
+        ui.post(statsTicker)
         load()
     }
 
     private fun load() {
         val p = video ?: return
-        val url = candidates[current]
+        val url = candidates.getOrNull(current) ?: return
         center.visibility = View.VISIBLE
-        center.text = if (attempts == 0 && current == 0) "Cargando el canal…" else "Probando otra forma de abrir el canal (${current + 1}/${candidates.size})…"
+        center.text = if (attempts == 0 && current == 0) "Cargando ${chans.getOrNull(chIdx)?.name ?: "canal"}…"
+        else "Probando alternativa (${current + 1}/${candidates.size})…"
         val b = MediaItem.Builder().setUri(url)
         if (url.contains(".m3u8", true)) b.setMimeType(MimeTypes.APPLICATION_M3U8)
         p.setMediaItem(b.build())
         p.prepare()
         p.playWhenReady = true
         ui.removeCallbacks(loadTimeout)
-        ui.postDelayed(loadTimeout, 25_000)
+        // Timeout rápido (9 s) en el primer intento para failover ágil; 16 s en reconexión
+        ui.postDelayed(loadTimeout, if (wasReady) 16_000L else 9_000L)
     }
 
     private fun fail(reason: String) {
         if (released) return
         ui.removeCallbacks(loadTimeout)
-        stallStart = 0
         val p = video ?: return
         p.stop()
         if (wasReady) {
-            // Ya se estaba viendo: se ha cortado. Reintenta la misma dirección.
+            // Conservamos stallStartWallMs para ajustar la radio cuando vuelva la imagen!
+            if (stallStartWallMs == 0L) stallStartWallMs = SystemClock.elapsedRealtime()
             wasReady = false
             center.visibility = View.VISIBLE
-            center.text = "Se ha cortado la señal ($reason). Reintentando…"
-            ui.postDelayed({ if (!released) load() }, 2000)
+            center.text = "Corte de señal ($reason). Reconectando…"
+            ui.postDelayed({ if (!released) load() }, 1800)
             return
         }
         errors += "${shortUrl(candidates[current])}: $reason"
         attempts++
         current = (current + 1) % candidates.size
         if (attempts >= candidates.size && chIdx + 1 < chans.size) {
-            // Este canal no va: el siguiente candidato
             val bad = chans[chIdx].name
             chIdx++
-            candidates = variantsOf(chans[chIdx].url)
-            current = 0; attempts = 0
-            showOverlay("«$bad» no funciona. Probando «${chans[chIdx].name}»", long = true)
-            ui.postDelayed({ if (!released) load() }, 800)
+            candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
+            current = 0; attempts = 0; stallStartWallMs = 0L
+            showOverlay("«$bad» no responde. Saltando a «${chans[chIdx].name}»", long = true)
+            ui.postDelayed({ if (!released) load() }, 600)
             return
         }
         if (attempts >= candidates.size) {
             center.visibility = View.VISIBLE
-            center.text = "No se puede ver este canal.\n\n" + errors.takeLast(4).joinToString("\n") +
-                "\n\n" + (if (chans.size > 1) "Pulsa ←/→ para probar otro canal de este partido, o Atrás. " else "Pulsa Atrás y prueba otro. ") + "Si ningún canal funciona, prueba a ver este mismo en TiviMate con la VPN puesta."
+            center.text = "No se puede abrir este canal.\n\n" + errors.takeLast(3).joinToString("\n") +
+                "\n\nPulsa MENU para cambiar de canal o rotar la VPN / Gluetun."
             return
         }
-        ui.postDelayed({ if (!released) load() }, 800)
+        ui.postDelayed({ if (!released) load() }, 500)
     }
 
-    private fun shortUrl(u: String) = u.replace(Regex("/live/[^/]+/[^/]+/"), "/live/…/").replace(Regex("//([^/]+)/[^/]+/[^/]+/(\\d+)$"), "//$1/…/$2")
+    private fun shortUrl(u: String) =
+        u.replace(Regex("/live/[^/]+/[^/]+/"), "/live/…/").replace(Regex("//([^/]+)/[^/]+/[^/]+/(\\d+)$"), "//$1/…/$2")
 
-    // ---------- Radio ----------
+    // ---------- Audio y Radio ----------
+
+    private fun tvVolumeForCurrentMix(): Float = when (prefs.audioMixMode) {
+        AudioMixMode.RADIO_ONLY -> 0f
+        AudioMixMode.RADIO_AMBIENT -> prefs.ambientVolume
+        AudioMixMode.TV_ONLY -> 1f
+    }
+
+    private fun applyAudioMix() {
+        val mode = prefs.audioMixMode
+        video?.volume = tvVolumeForCurrentMix()
+        if (mode == AudioMixMode.TV_ONLY) {
+            app.radio.setVolume(0f)
+        } else {
+            app.startRadio()
+            app.radio.setVolume(mode.radioVolume)
+        }
+    }
 
     private fun changeDelay(diff: Float, note: String? = null) {
         val v = ((prefs.delay + diff) * 10).roundToInt() / 10f
-        prefs.delay = v.coerceIn(0f, DelayAudioProcessor.MAX_SEC - 5f)
+        setDelayInternal(v, note)
+    }
+
+    private fun setDelayInternal(sec: Float, note: String? = null) {
+        prefs.delay = sec.coerceIn(0f, DelayAudioProcessor.MAX_SEC - 5f)
         app.radio.setDelay(prefs.delay)
         showOverlay(note)
     }
 
-    private fun toggleAudio() {
-        prefs.radioOn = !prefs.radioOn
-        video?.volume = if (prefs.radioOn) 0f else 1f
-        if (prefs.radioOn) { app.startRadio(); app.radio.setAudible(true) } else app.radio.setAudible(false)
-        showOverlay(if (prefs.radioOn) "Suena la radio" else "Suena la tele")
+    private fun cycleAudio() {
+        prefs.audioMixMode = prefs.audioMixMode.next()
+        applyAudioMix()
+        showOverlay("Audio: ${prefs.audioMixMode.label}")
     }
 
-    // ---------- Mando ----------
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
-        when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) switchChannel(-1)
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) switchChannel(1)
-            KeyEvent.KEYCODE_DPAD_UP -> if (prefs.radioOn) changeDelay(0.5f) else showOverlay()
-            KeyEvent.KEYCODE_DPAD_DOWN -> if (prefs.radioOn) changeDelay(-0.5f) else showOverlay()
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (prefs.radioOn) changeDelay(5f) else showOverlay()
-            KeyEvent.KEYCODE_MEDIA_REWIND -> if (prefs.radioOn) changeDelay(-5f) else showOverlay()
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> if (event.repeatCount == 0) syncTap()
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MENU -> if (event.repeatCount == 0) toggleAudio()
-            else -> return super.dispatchKeyEvent(event)
+    private fun syncTapInternal() {
+        if (prefs.audioMixMode == AudioMixMode.TV_ONLY) {
+            showOverlay("Activa la radio primero (▶❚❚)")
+            return
         }
-        return true
-    }
-
-    private fun syncTap() {
-        if (!prefs.radioOn) { showOverlay(); return }
         val now = SystemClock.elapsedRealtime()
         if (syncStart == 0L || now - syncStart > 90_000) {
             syncStart = now
@@ -282,61 +435,369 @@ class PlayerActivity : Activity() {
         }
     }
 
-    /** Pasa al canal anterior o siguiente de los que emiten este partido. */
-    private fun switchChannel(dir: Int) {
-        if (chans.size < 2) { showOverlay("Este partido solo tiene un canal en tu lista"); return }
+    private fun switchToChannel(idx: Int) {
+        if (chans.isEmpty()) return
+        val target = ((idx % chans.size) + chans.size) % chans.size
         ui.removeCallbacks(loadTimeout)
-        chIdx = (chIdx + dir + chans.size) % chans.size
-        candidates = variantsOf(chans[chIdx].url)
-        current = 0; attempts = 0; wasReady = false; stallStart = 0
+        chIdx = target
+        candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
+        current = 0; attempts = 0; wasReady = false; stallStartWallMs = 0L
         errors.clear()
         video?.stop()
         load()
         showOverlay()
     }
 
-    private val hideOverlay = Runnable { overlay.visibility = View.GONE }
+    // ---------- Cajón lateral de controles ----------
+
+    private fun isDrawerOpen() = drawerScroll.visibility == View.VISIBLE
+
+    private fun toggleDrawer() {
+        if (isDrawerOpen()) {
+            drawerScroll.visibility = View.GONE
+            showOverlay()
+        } else {
+            rebuildDrawer()
+            drawerScroll.visibility = View.VISIBLE
+            overlayBox.visibility = View.GONE
+            drawerScroll.post {
+                for (i in 0 until drawerContent.childCount) {
+                    val v = drawerContent.getChildAt(i)
+                    if (v.isFocusable) { v.requestFocus(); break }
+                }
+            }
+        }
+    }
+
+    private fun rebuildDrawer() {
+        drawerContent.removeAllViews()
+        fun section(t: String) {
+            drawerContent.addView(text(12.5f, Ui.MUTED, bold = true).apply { text = t.uppercase(); setPadding(dp(4), dp(14), 0, dp(6)) })
+        }
+        fun item(label: String, onClick: () -> Unit) {
+            val b = button(label, compact = true) { onClick() }.apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+            drawerContent.addView(b, lp().apply { setMargins(0, dp(3), 0, dp(3)) })
+        }
+
+        drawerContent.addView(text(20f, Ui.FG, bold = true).apply { text = "Controles en directo" })
+        drawerContent.addView(text(12.5f, Ui.MUTED).apply { text = Net.activeRouteLabel(app) })
+
+        if (chans.size > 1) {
+            section("Canales de este partido (${chans.size})")
+            chans.forEachIndexed { idx, ch ->
+                val mark = if (idx == chIdx) "▶ " else "   "
+                val q = ch.qualityBadge()?.let { " [$it]" } ?: ""
+                item("$mark${ch.name}$q") {
+                    drawerScroll.visibility = View.GONE
+                    switchToChannel(idx)
+                }
+            }
+        }
+
+        section("Audio")
+        for (m in AudioMixMode.values()) {
+            val mark = if (prefs.audioMixMode == m) "✓ " else "   "
+            item("$mark${m.label}") {
+                prefs.audioMixMode = m
+                applyAudioMix()
+                rebuildDrawer()
+            }
+        }
+
+        section("Emisora de radio")
+        for (pr in RadioPreset.BUILTIN) {
+            val mark = if (prefs.radioUrl == pr.url) "✓ " else "   "
+            item("$mark${pr.name}") {
+                switchRadio(pr.name, pr.url)
+                rebuildDrawer()
+            }
+        }
+
+        section("Vídeo y anti-tirones")
+        for (bp in BufferProfile.values()) {
+            val mark = if (prefs.bufferProfile == bp) "✓ " else "   "
+            item("${mark}Buffer: ${bp.label}") {
+                setBufferProfile(bp)
+                rebuildDrawer()
+            }
+        }
+        item((if (prefs.autoFrameRate) "✓ " else "   ") + "Auto Frame Rate (50/60 Hz)") {
+            toggleAfr()
+            rebuildDrawer()
+        }
+        item((if (prefs.showStats) "✓ " else "   ") + "Estadísticas técnicas") {
+            toggleStats()
+            rebuildDrawer()
+        }
+
+        section("Red y VPN")
+        if (prefs.proxy.isNotBlank()) {
+            item("🔄 Rotar túnel Gluetun (Raspberry)") {
+                drawerScroll.visibility = View.GONE
+                rotateGluetunLive()
+            }
+        }
+        val profiles = prefs.vpnProfiles()
+        for (pr in profiles) {
+            val active = !Net.viaRaspberry && prefs.activeVpnProfileId == pr.id
+            val mark = if (active) "🔒 " else "   "
+            item("${mark}VPN Fire TV: ${pr.name}") {
+                drawerScroll.visibility = View.GONE
+                switchWireGuardLive(pr)
+            }
+        }
+        item("✕ Cerrar menú") { toggleDrawer() }
+    }
+
+    private fun rotateGluetunLive() {
+        showOverlay("Reiniciando túnel VPN en Gluetun…", long = true)
+        scope.launch {
+            val st = withContext(Dispatchers.IO) {
+                val r = GluetunClient.restartTunnel(prefs.proxy, prefs.gluetunControl, prefs.gluetunApiKey)
+                Net.prepare(app, forceCheck = true)
+                r
+            }
+            if (released) return@launch
+            if (st.controlReachable && st.vpnRunning) {
+                showOverlay("Gluetun reconectado: ${st.summary()}", long = true)
+                reloadVideoForNewNetwork()
+            } else {
+                showOverlay(st.error ?: "No se pudo rotar Gluetun", long = true)
+            }
+        }
+    }
+
+    private fun switchWireGuardLive(profile: VpnProfile) {
+        showOverlay("Cambiando a ${profile.name}…", long = true)
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                prefs.selectVpnProfile(profile.id)
+                prefs.networkMode = NetworkMode.WIREGUARD
+                Net.prepare(app, forceCheck = true)
+            }
+            if (released) return@launch
+            if (err == null) {
+                showOverlay("Conectado a ${profile.name}", long = true)
+                reloadVideoForNewNetwork()
+            } else {
+                showOverlay("Error VPN: $err", long = true)
+            }
+        }
+    }
+
+    // ---------- Mando Fire TV ----------
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK && isDrawerOpen()) {
+            toggleDrawer()
+            return true
+        }
+        if (isDrawerOpen()) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_MENU) {
+                toggleDrawer()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
+                if (chans.size < 2) showOverlay("Este partido solo tiene un canal") else switchToChannel(chIdx - 1)
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
+                if (chans.size < 2) showOverlay("Este partido solo tiene un canal") else switchToChannel(chIdx + 1)
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(0.5f) else showOverlay()
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-0.5f) else showOverlay()
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(5f) else showOverlay()
+            KeyEvent.KEYCODE_MEDIA_REWIND -> if (prefs.audioMixMode != AudioMixMode.TV_ONLY) changeDelay(-5f) else showOverlay()
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                if (event.repeatCount == 0) syncTapInternal()
+                else if (event.repeatCount == 5) toggleDrawer() // pulsación larga abre el cajón
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE ->
+                if (event.repeatCount == 0) cycleAudio()
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> if (event.repeatCount == 0) toggleDrawer()
+            else -> return super.dispatchKeyEvent(event)
+        }
+        return true
+    }
+
+    // ---------- OSD y estadísticas ----------
+
+    private val hideOverlay = Runnable { overlayBox.visibility = View.GONE }
+
+    private fun refreshRadioBar() {
+        val saved = app.radio.historySeconds()
+        val delay = prefs.delay
+        val pct = if (delay <= 0.1f) 100 else ((saved / delay) * 100f).toInt().coerceIn(0, 100)
+        radioBar.progress = pct
+    }
 
     private fun showOverlay(note: String? = null, long: Boolean = false) {
-        val lines = mutableListOf<String>()
-        if (note != null) lines += note
-        if (chans.isNotEmpty()) {
-            val site = siteNames.getOrNull(chIdx)?.takeIf { it.isNotBlank() }
-            lines += "📺 Canal ${chIdx + 1}/${chans.size}: ${chans[chIdx].name}" + (site?.let { " ($it)" } ?: "") +
-                (if (chans.size > 1) "   ←/→ cambiar" else "")
-        }
-        if (prefs.radioOn) {
-            lines += "📻 ${prefs.radioName}: ${app.radio.status} · retardo ${fmtSec(prefs.delay)} s"
-            val saved = app.radio.historySeconds()
-            if (app.radio.status == "en directo" && saved < prefs.delay) {
-                lines += "Empezará a sonar en ${fmtSec(prefs.delay - saved)} s (aún no hay tanta radio guardada)"
-            }
-            lines += "↑/↓ ±0,5 s   ⏪/⏩ ±5 s   OK, OK: sincronizar   ▶❚❚: oír la tele"
+        if (isDrawerOpen()) return
+        if (note != null) {
+            overlayNote.text = note
+            overlayNote.visibility = View.VISIBLE
         } else {
-            lines += "📺 Sonido de la tele   ·   ▶❚❚: oír la radio"
+            overlayNote.visibility = View.GONE
         }
-        overlay.text = lines.joinToString("\n")
-        overlay.visibility = View.VISIBLE
+        overlayTitle.text = title
+        val ch = chans.getOrNull(chIdx)
+        val site = siteNames.getOrNull(chIdx)?.takeIf { it.isNotBlank() }
+        overlayChan.text = if (ch != null) {
+            "Canal ${chIdx + 1}/${chans.size}: ${ch.name}" + (site?.let { " ($it)" } ?: "")
+        } else ""
+        val q = ch?.qualityBadge()
+        if (q != null) {
+            overlayBadge.text = q
+            overlayBadge.visibility = View.VISIBLE
+        } else {
+            overlayBadge.visibility = View.GONE
+        }
+
+        if (prefs.audioMixMode != AudioMixMode.TV_ONLY) {
+            val saved = app.radio.historySeconds()
+            val waiting = if (app.radio.status == "en directo" && saved < prefs.delay) {
+                " · suena en ${fmtSec(prefs.delay - saved)} s"
+            } else ""
+            overlayRadio.text = "📻 ${prefs.radioName} (${app.radio.status}) · retardo ${fmtSec(prefs.delay)} s · ${prefs.audioMixMode.label}$waiting"
+            radioBar.visibility = View.VISIBLE
+            refreshRadioBar()
+        } else {
+            overlayRadio.text = "📺 Sonido de la tele  ·  ${Net.activeRouteLabel(app)}"
+            radioBar.visibility = View.GONE
+        }
+        overlayKeys.text = "←/→ canal   ↑/↓ ±0,5 s   ⏪/⏩ ±5 s   OK×2 sincro   ▶❚❚ audio   ≡ menú/VPN"
+
+        overlayBox.visibility = View.VISIBLE
         ui.removeCallbacks(hideOverlay)
-        ui.postDelayed(hideOverlay, if (long) 8000 else 4000)
+        ui.postDelayed(hideOverlay, if (long) 8000 else 4500)
+    }
+
+    private fun formatStatsText(): String {
+        val bufSec = video?.let { ((it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) / 1000f) } ?: 0f
+        val hz = VideoConfig.currentRefreshRate(this)
+        val res = if (vidW > 0) "${vidW}×${vidH}" else "—"
+        val fps = if (vidFps > 0f) String.format("%.1f fps", vidFps) else "—"
+        val hzStr = if (hz > 0f) String.format("%.0f Hz", hz) else "—"
+        val br = if (vidBitrateKbps > 0) "${vidBitrateKbps} kbps" else "—"
+        return buildString {
+            appendLine("$res · $fps → $hzStr  (AFR ${if (prefs.autoFrameRate) "ON" else "OFF"})")
+            appendLine("Códecs: ${vidCodec.ifBlank { "—" }} / ${audCodec.ifBlank { "—" }} · $br")
+            appendLine("Buffer: ${fmtSec(bufSec)} s (${prefs.bufferProfile.id}) · Radio hist: ${fmtSec(app.radio.historySeconds())} s")
+            append("Red: ${Net.activeRouteLabel(app)}")
+        }
+    }
+
+    // ---------- Implementación de PlayerStateBus.Controller (control desde el móvil) ----------
+
+    override fun currentSnapshot(): PlayerStateBus.Snapshot {
+        val bufSec = video?.let { ((it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) / 1000f) } ?: 0f
+        return PlayerStateBus.Snapshot(
+            playing = !released,
+            title = title,
+            channels = chans,
+            channelIndex = chIdx,
+            radioName = prefs.radioName,
+            radioUrl = prefs.radioUrl,
+            radioStatus = app.radio.status,
+            delaySec = prefs.delay,
+            historySec = app.radio.historySeconds(),
+            audioMix = prefs.audioMixMode,
+            bufferProfile = prefs.bufferProfile,
+            autoFrameRate = prefs.autoFrameRate,
+            showStats = prefs.showStats,
+            syncWaiting = syncStart != 0L,
+            stats = PlayerStateBus.Stats(
+                width = vidW,
+                height = vidH,
+                fps = vidFps,
+                displayHz = VideoConfig.currentRefreshRate(this),
+                videoCodec = vidCodec,
+                audioCodec = audCodec,
+                bitrateKbps = vidBitrateKbps,
+                bufferSec = bufSec,
+                route = Net.activeRouteLabel(app),
+            ),
+        )
+    }
+
+    override fun adjustDelay(deltaSec: Float) = runOnUiThread { changeDelay(deltaSec) }
+    override fun setDelayExact(sec: Float) = runOnUiThread { setDelayInternal(sec, "Retardo: ${fmtSec(sec)} s") }
+    override fun syncTap() = runOnUiThread { syncTapInternal() }
+    override fun setAudioMix(mode: AudioMixMode) = runOnUiThread {
+        prefs.audioMixMode = mode
+        applyAudioMix()
+        showOverlay("Audio: ${mode.label}")
+    }
+    override fun selectChannel(index: Int) = runOnUiThread { switchToChannel(index) }
+    override fun switchRadio(name: String, url: String) = runOnUiThread {
+        prefs.radioName = name
+        prefs.radioUrl = url
+        if (prefs.audioMixMode == AudioMixMode.TV_ONLY) prefs.audioMixMode = AudioMixMode.RADIO_ONLY
+        app.radio.setDelay(prefs.delay)
+        app.radio.switchStation(url, Http.UA)
+        applyAudioMix()
+        showOverlay("Emisora: $name", long = true)
+    }
+    override fun setBufferProfile(profile: BufferProfile) = runOnUiThread {
+        prefs.bufferProfile = profile
+        showOverlay("Buffer cambiado a ${profile.label}. Recargando…", long = true)
+        reloadVideoForNewNetwork()
+    }
+    override fun toggleAfr() = runOnUiThread {
+        prefs.autoFrameRate = !prefs.autoFrameRate
+        if (prefs.autoFrameRate && vidFps > 1f) VideoConfig.applyAutoFrameRate(this, vidFps)
+        else VideoConfig.resetFrameRate(this)
+        showOverlay("Auto Frame Rate: ${if (prefs.autoFrameRate) "activado" else "desactivado"}")
+    }
+    override fun toggleStats() = runOnUiThread {
+        prefs.showStats = !prefs.showStats
+        statsView.visibility = if (prefs.showStats) View.VISIBLE else View.GONE
+    }
+    override fun reloadVideoForNewNetwork() = runOnUiThread {
+        if (released) return@runOnUiThread
+        wasReady = false
+        attempts = 0
+        current = 0
+        startVideo()
     }
 
     // ---------- Ciclo de vida ----------
 
-    private fun releaseAll() {
-        if (released) return
-        released = true
-        ui.removeCallbacksAndMessages(null)
-        scope.cancel()
-        playerView.player = null
-        video?.release(); video = null
-        app.radio.setAudible(false) // sigue grabando en silencio para el próximo canal
+    override fun onStart() {
+        super.onStart()
+        if (pausedByLifecycle && !released) {
+            pausedByLifecycle = false
+            video?.playWhenReady = true
+            applyAudioMix()
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        releaseAll()
-        finish()
+        if (!isFinishing) {
+            // Pausa limpia ante avisos temporales del sistema sin cerrar el partido
+            pausedByLifecycle = true
+            video?.playWhenReady = false
+            app.radio.setVolume(0f)
+        } else {
+            releaseAll()
+        }
+    }
+
+    private fun releaseAll() {
+        if (released) return
+        released = true
+        if (PlayerStateBus.controller === this) PlayerStateBus.controller = null
+        ui.removeCallbacksAndMessages(null)
+        scope.cancel()
+        VideoConfig.resetFrameRate(this)
+        playerView.player = null
+        video?.release()
+        video = null
+        app.radio.setVolume(0f) // sigue grabando en silencio para el próximo canal
     }
 
     override fun onDestroy() {
@@ -345,16 +806,23 @@ class PlayerActivity : Activity() {
     }
 
     companion object {
-        fun intent(ctx: Context, ch: Channel, title: String) = intent(ctx, listOf(ch), emptyList(), emptyList(), title, false)
+        fun intent(ctx: Context, ch: Channel, title: String) =
+            intent(ctx, listOf(ch), emptyList(), emptyList(), title, false)
 
-        /** Varios canales candidatos: si uno no funciona, se prueba el siguiente. */
-        fun intent(ctx: Context, chans: List<Channel>, sites: List<String>, siteNames: List<String>, title: String, auto: Boolean) =
-            Intent(ctx, PlayerActivity::class.java)
-                .putStringArrayListExtra("urls", ArrayList(chans.map { it.url }))
-                .putStringArrayListExtra("names", ArrayList(chans.map { it.name }))
-                .putStringArrayListExtra("groups", ArrayList(chans.map { it.group }))
-                .putStringArrayListExtra("sites", ArrayList(sites))
-                .putStringArrayListExtra("siteNames", ArrayList(siteNames))
-                .putExtra("title", title).putExtra("auto", auto)
+        fun intent(
+            ctx: Context,
+            chans: List<Channel>,
+            sites: List<String>,
+            siteNames: List<String>,
+            title: String,
+            auto: Boolean,
+        ): Intent = Intent(ctx, PlayerActivity::class.java)
+            .putStringArrayListExtra("urls", ArrayList(chans.map { it.url }))
+            .putStringArrayListExtra("names", ArrayList(chans.map { it.name }))
+            .putStringArrayListExtra("groups", ArrayList(chans.map { it.group }))
+            .putStringArrayListExtra("sites", ArrayList(sites))
+            .putStringArrayListExtra("siteNames", ArrayList(siteNames))
+            .putExtra("title", title)
+            .putExtra("auto", auto)
     }
 }

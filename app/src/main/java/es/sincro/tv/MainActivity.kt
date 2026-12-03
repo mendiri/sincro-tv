@@ -3,23 +3,48 @@ package es.sincro.tv
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.wireguard.android.backend.Tunnel
-import es.sincro.tv.Ui.background
-import es.sincro.tv.Ui.button
-import es.sincro.tv.Ui.dp
-import es.sincro.tv.Ui.hbox
-import es.sincro.tv.Ui.lp
-import es.sincro.tv.Ui.margins
-import es.sincro.tv.Ui.text
-import es.sincro.tv.Ui.vbox
+import es.sincro.tv.data.AutoAssign
+import es.sincro.tv.data.Channel
+import es.sincro.tv.data.Countries
+import es.sincro.tv.data.Follow
+import es.sincro.tv.data.GuideCache
+import es.sincro.tv.data.LiveGuide
+import es.sincro.tv.data.Match
+import es.sincro.tv.data.Schedule
+import es.sincro.tv.data.Stations
+import es.sincro.tv.net.GluetunClient
+import es.sincro.tv.net.Net
+import es.sincro.tv.net.VpnController
+import es.sincro.tv.ui.QrCode
+import es.sincro.tv.ui.Ui
+import es.sincro.tv.ui.Ui.background
+import es.sincro.tv.ui.Ui.badge
+import es.sincro.tv.ui.Ui.button
+import es.sincro.tv.ui.Ui.chip
+import es.sincro.tv.ui.Ui.dp
+import es.sincro.tv.ui.Ui.hbox
+import es.sincro.tv.ui.Ui.lp
+import es.sincro.tv.ui.Ui.margins
+import es.sincro.tv.ui.Ui.text
+import es.sincro.tv.ui.Ui.vbox
+import es.sincro.tv.web.SetupServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
@@ -33,22 +58,28 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
     private val app get() = App.instance
     private val scope = MainScope()
+
     private lateinit var status: TextView
     private lateinit var help: TextView
     private lateinit var list: RecyclerView
+    private lateinit var sportBar: LinearLayout
+    private lateinit var filterBtn: Button
+    private lateinit var netBtn: Button
+    private lateinit var updateBtn: Button
+
     private val adapter = MatchAdapter()
     private var vpnError: String? = null
     private var loading = false
     private var guideNote: String? = null
-    private lateinit var filterBtn: android.widget.Button
-    /** La última guía descargada (sin filtrar), para cambiar de vista sin volver a descargarla. */
+    private var selectedSport: String? = null
     private var lastAll: List<Match> = emptyList()
     private var lastMatches: Result<List<Match>>? = null
     private var lastPlaylist: Result<Any>? = null
+    private var pendingUpdate: Updater.Release? = null
+    private var searching = false
 
     private fun filterLabel() = if (app.prefs.onlyTeams) "★ Lo que sigo" else "☰ Todo"
 
-    /** Botón de la cabecera: solo lo que sigues ↔ todos los partidos. */
     private fun toggleFilter() {
         app.prefs.onlyTeams = !app.prefs.onlyTeams
         filterBtn.text = filterLabel()
@@ -58,30 +89,49 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = vbox().apply { setPadding(dp(48), dp(24), dp(48), dp(12)) }
+        val root = vbox().apply { setPadding(dp(44), dp(22), dp(44), dp(12)) }
 
+        // Cabecera
         val header = hbox()
-        header.addView(text(34f, light = true).apply { text = "Sincro TV  ${packageManager.getPackageInfo(packageName, 0).versionName}" }, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        filterBtn = button(filterLabel()) { toggleFilter() }
-        header.addView(filterBtn.margins(r = dp(10)))
-        header.addView(button("Ver un canal") { openPicker(null, null, null) }.margins(r = dp(10)))
-        header.addView(button("Actualizar") { loadAll(force = true) }.margins(r = dp(10)))
-        updateBtn = button("⬆ Actualizar") { pendingUpdate?.let { askUpdate(it) } }.apply { visibility = View.GONE }
-        header.addView(updateBtn.margins(r = dp(10)))
-        header.addView(button("Ajustes") { showSettingsHelp() })
+        val titleRow = hbox().apply {
+            addView(text(32f, light = true).apply { text = "Sincro TV" })
+            addView(
+                badge("v${Updater.installedName(this@MainActivity)}", Ui.ACCENT).margins(l = dp(10)),
+            )
+        }
+        header.addView(titleRow, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        netBtn = button("Red / VPN", compact = true) { showNetworkDialog() }
+        header.addView(netBtn.margins(r = dp(8)))
+        filterBtn = button(filterLabel(), compact = true) { toggleFilter() }
+        header.addView(filterBtn.margins(r = dp(8)))
+        header.addView(button("Ver canal", compact = true) { openPicker(null, null, null) }.margins(r = dp(8)))
+        header.addView(button("Actualizar", compact = true) { loadAll(force = true) }.margins(r = dp(8)))
+        updateBtn = button("⬆ Actualizar", compact = true) { pendingUpdate?.let { askUpdate(it) } }.apply { visibility = View.GONE }
+        header.addView(updateBtn.margins(r = dp(8)))
+        header.addView(button("Ajustes · QR", compact = true) { showSettingsQrDialog() })
         root.addView(header, lp())
 
-        status = text(15f, Ui.MUTED).apply { setPadding(0, dp(6), 0, dp(10)) }
+        status = text(14f, Ui.MUTED).apply { setPadding(0, dp(6), 0, dp(6)) }
         root.addView(status, lp())
 
-        help = text(20f).apply { visibility = View.GONE; setLineSpacing(0f, 1.25f) }
+        // Barra rápida de deportes
+        sportBar = hbox()
+        val sportScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(sportBar)
+        }
+        root.addView(sportScroll, lp().apply { setMargins(0, 0, 0, dp(8)) })
+
+        help = text(19f).apply { visibility = View.GONE; setLineSpacing(0f, 1.25f) }
         root.addView(help, lp())
 
         list = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = this@MainActivity.adapter
             clipToPadding = false
-            setPadding(dp(4), dp(4), dp(4), dp(24))
+            itemAnimator = null
+            setPadding(dp(4), dp(2), dp(4), dp(24))
         }
         root.addView(list, lp(h = 0, weight = 1f))
         window.setBackgroundDrawable(background())
@@ -95,13 +145,14 @@ class MainActivity : Activity() {
 
     private fun startServer() {
         if (app.server != null) return
-        try { app.server = SetupServer().also { it.start() } } catch (e: Exception) { app.server = null }
+        try { app.server = SetupServer().also { it.start() } } catch (_: Exception) { app.server = null }
     }
 
     private fun settingsUrl() = "http://${lanAddress() ?: "IP-DEL-FIRE-TV"}:${SetupServer.PORT}"
 
     private fun prepareVpnThenLoad() {
-        if (app.vpn.isConfigured()) {
+        val needConsent = app.prefs.networkMode in setOf(NetworkMode.AUTO, NetworkMode.WIREGUARD) && app.vpn.isConfigured()
+        if (needConsent && !(app.prefs.networkMode == NetworkMode.AUTO && app.prefs.proxy.isNotBlank())) {
             val consent = VpnService.prepare(this)
             if (consent != null) {
                 startActivityForResult(consent, REQ_VPN)
@@ -125,33 +176,53 @@ class MainActivity : Activity() {
         val p = app.prefs
         if (p.m3u.isBlank()) {
             help.visibility = View.VISIBLE
-            help.text = "Primero hay que configurar la app.\n\n" +
-                "En el móvil, conectado a la misma wifi que el Fire TV, abre el navegador y entra en:\n\n" +
+            help.text = "Primero hay que configurar Sincro TV 2.0.\n\n" +
+                "Pulsa «Ajustes · QR» arriba para escanear el código con el móvil, o abre en tu navegador:\n\n" +
                 "    ${settingsUrl()}\n\n" +
-                "Ahí pegas el enlace de tu lista de canales y la configuración WireGuard de Proton VPN."
-            status.text = ""
+                "Ahí configuras tu lista IPTV, el proxy de Gluetun (Raspberry) y/o tus perfiles de Proton VPN."
+            status.text = "Esperando configuración inicial · ${settingsUrl()}"
             adapter.submit(emptyList())
             return
         }
         help.visibility = View.GONE
-        if (force && app.vpn.isConfigured() && VpnService.prepare(this) != null) { prepareVpnThenLoad(); return }
         loading = true
-        // La última guía guardada sale al momento; la nueva llega en unos segundos
-        if (adapter.itemCount == 0) GuideCache.load(filesDir)?.let { cached ->
-            showMatches(Schedule.upcoming(cached, Clock.madrid()))
+
+        if (adapter.itemCount == 0) {
+            GuideCache.load(filesDir)?.let { cached ->
+                showMatches(Schedule.upcoming(cached, Clock.madrid()))
+            }
         }
+
         scope.launch {
             try {
-                if (p.useProxy || app.vpn.isConfigured()) {
-                    status.text = if (p.useProxy) "Conectando con la Raspberry…" else "Conectando la VPN…"
-                    vpnError = withContext(Dispatchers.IO) { Net.prepare(app) }
+                if (p.networkMode != NetworkMode.DIRECT) {
+                    status.text = when (p.networkMode) {
+                        NetworkMode.GLUETUN, NetworkMode.AUTO -> "Comprobando Gluetun / VPN…"
+                        NetworkMode.WIREGUARD -> "Conectando VPN WireGuard…"
+                        NetworkMode.DIRECT -> ""
+                    }
+                    vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
+                    // Si cayó a WireGuard y falta consentimiento del sistema, pedirlo una vez
+                    if (vpnError?.contains("permiso") == true) {
+                        val consent = VpnService.prepare(this@MainActivity)
+                        if (consent != null) {
+                            loading = false
+                            startActivityForResult(consent, REQ_VPN)
+                            return@launch
+                        }
+                    }
+                } else {
+                    withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
                 }
+                updateNetButtonLabel()
                 app.startRadio()
-                status.text = "Actualizando la guía…"
-                // Guía y lista de canales a la vez
-                val playlistJob = async(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(p.m3u, force); app.playlist.index() } }
+
+                status.text = "Actualizando la guía deportiva…"
+                val playlistJob = async(Dispatchers.IO) {
+                    runCatching { app.playlist.ensureLoaded(p.m3u, force) }
+                }
+                guideNote = null
                 val matches = withContext(Dispatchers.IO) {
-                    // La guía elegida; si falla, la otra
                     val first: () -> List<Match> = if (p.guide == "futbolenlatv") Schedule::fetch else LiveGuide::fetch
                     val second: () -> List<Match> = if (p.guide == "futbolenlatv") LiveGuide::fetch else Schedule::fetch
                     runCatching(first).recoverCatching { e1 -> second().also { guideNote = "guía de reserva (${e1.message})" } }
@@ -161,52 +232,221 @@ class MainActivity : Activity() {
                     withContext(Dispatchers.IO) { GuideCache.save(filesDir, ms) }
                 }
                 lastMatches = matches
-                status.text = statusLine(matches, null) + "   ·   Cargando tus canales…"
+                status.text = statusLine(matches, null) + "   ·   Cargando lista IPTV…"
                 val playlist = playlistJob.await()
                 lastPlaylist = playlist
                 status.text = statusLine(matches, playlist)
+                updateNetButtonLabel()
             } finally {
                 loading = false
             }
         }
     }
 
+    private fun updateNetButtonLabel() {
+        netBtn.text = when {
+            Net.viaRaspberry -> if (Net.lastExitCountry.isNotBlank()) "🌐 Gluetun · ${Net.lastExitCountry.substringBefore(" ·")}" else "🌐 Gluetun"
+            app.vpn.state == Tunnel.State.UP -> "🔒 ${app.prefs.activeVpnProfile()?.name ?: "VPN"}"
+            app.prefs.networkMode == NetworkMode.DIRECT -> "🌐 Directo"
+            else -> "🌐 Red / VPN"
+        }
+    }
+
     private fun statusLine(matches: Result<List<Match>>, playlist: Result<Any>?): String {
         val p = app.prefs
         val parts = mutableListOf<String>()
-        parts += when {
-            Net.viaRaspberry -> "Red: Raspberry (${p.proxy})"
-            Net.raspberryProblem != null && app.vpn.state == Tunnel.State.UP -> "${Net.raspberryProblem}: uso la VPN del Fire TV"
-            Net.raspberryProblem != null -> "${Net.raspberryProblem}"
-            !app.vpn.isConfigured() -> "VPN sin configurar"
-            vpnError != null -> "VPN: error ($vpnError)"
-            app.vpn.state == Tunnel.State.UP -> "VPN conectada"
-            else -> "VPN desconectada"
-        }
+        parts += Net.activeRouteLabel(app)
+        if (vpnError != null && !Net.viaRaspberry && app.vpn.state != Tunnel.State.UP) parts += "Error red: $vpnError"
         playlist?.let {
             parts += it.fold(
-                { "${NumberFormat.getInstance(Locale("es", "ES")).format(app.playlist.channels.size)} canales" },
-                { e -> "Lista de canales: ${e.message}" },
+                { "${NumberFormat.getInstance(Locale("es", "ES")).format(app.playlist.count())} canales" },
+                { e -> "Lista: ${e.message}" },
             )
         }
-        parts += (if (p.guide == "futbolenlatv") "Guía: futbolenlatv.es" else "Guía: Live Guide") +
-            (if (p.onlyTeams) " (solo lo que sigues)" else "")
+        parts += "Buffer: ${p.bufferProfile.label}"
+        parts += (if (p.guide == "futbolenlatv") "futbolenlatv.es" else "Live Guide") +
+            (if (p.onlyTeams) " (Lo que sigo)" else "")
         guideNote?.let { parts += it }
-        if (Clock.wrong) parts += "El reloj de este aparato ${Clock.describe()}: uso la hora de internet"
+        if (Clock.wrong) parts += "Reloj ${Clock.describe()}: hora internet"
         matches.exceptionOrNull()?.let { parts += "Guía: " + explainError(it) }
-        parts += "Ajustes desde el móvil: ${settingsUrl()}"
+        parts += "Móvil: ${settingsUrl()}"
         return parts.joinToString("   ·   ")
     }
 
-    /** Error en palabras: los fallos internos de Android traen solo un nombre técnico como mensaje. */
     private fun explainError(e: Throwable): String {
         val msg = e.message.orEmpty()
         return if (e is Error || msg.isBlank() || !msg.contains(' '))
-            "no se ha podido leer (fallo interno en este dispositivo: ${e.javaClass.simpleName}${if (msg.isNotBlank()) " $msg" else ""})"
+            "fallo interno (${e.javaClass.simpleName}${if (msg.isNotBlank()) " $msg" else ""})"
         else msg
     }
 
-    /** Aplica tus filtros (deportes, ligas y equipos que sigues) y enseña la lista. */
+    // ---------- Selector de Red / Gluetun / VPN en TV ----------
+
+    private fun showNetworkDialog() {
+        val p = app.prefs
+        val profiles = p.vpnProfiles()
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+
+        if (p.proxy.isNotBlank()) {
+            items += "🔄 Rotar servidor VPN en Raspberry (Gluetun)" to {
+                runNetworkAction("Reiniciando túnel VPN en Gluetun…") {
+                    val st = GluetunClient.restartTunnel(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                    Net.prepare(app, forceCheck = true)
+                    if (st.controlReachable && st.vpnRunning) "Gluetun reconectado: ${st.summary()}"
+                    else st.error ?: "No se pudo reiniciar Gluetun."
+                }
+            }
+            items += "🔍 Comprobar salida actual de Gluetun (${p.proxy})" to {
+                runNetworkAction("Comprobando salida de Gluetun…") {
+                    val st = GluetunClient.status(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                    val proxyMsg = Net.testProxy(p.proxy)
+                    if (st.controlReachable) "Control: ${st.summary()}\nProxy: $proxyMsg" else "Proxy: $proxyMsg\n(${st.error})"
+                }
+            }
+        }
+
+        // Modos de red
+        for (mode in NetworkMode.values()) {
+            val mark = if (p.networkMode == mode) "✓ " else "   "
+            items += "${mark}Modo: ${mode.label}" to {
+                p.networkMode = mode
+                runNetworkAction("Aplicando ${mode.label}…") {
+                    val err = Net.prepare(app, forceCheck = true)
+                    err?.let { "Aviso: $it" } ?: "Ruta activa: ${Net.activeRouteLabel(app)}"
+                }
+            }
+        }
+
+        // Perfiles WireGuard en Fire TV
+        for (prof in profiles) {
+            val active = p.activeVpnProfileId == prof.id && app.vpn.state == Tunnel.State.UP
+            val mark = if (active) "🔒 " else "   "
+            items += "${mark}Perfil Fire TV: ${prof.name}" to {
+                p.selectVpnProfile(prof.id)
+                p.networkMode = NetworkMode.WIREGUARD
+                val consent = VpnService.prepare(this)
+                if (consent != null) {
+                    startActivityForResult(consent, REQ_VPN)
+                } else {
+                    runNetworkAction("Conectando ${prof.name}…") {
+                        val err = Net.prepare(app, forceCheck = true)
+                        err?.let { "Error VPN: $it" } ?: "Conectado a ${prof.name}"
+                    }
+                }
+            }
+        }
+
+        if (profiles.size >= 2) {
+            items += "⚡ Medir latencia de todos los perfiles Proton" to {
+                runNetworkAction("Midiendo latencia de ${profiles.size} perfiles…") {
+                    val results = profiles.map { prof -> prof to VpnController.measureLatencyMs(prof.conf) }
+                        .sortedBy { if (it.second < 0) Long.MAX_VALUE else it.second }
+                    results.joinToString("\n") { (pr, ms) ->
+                        "${pr.name}: " + if (ms < 0) "sin respuesta" else "$ms ms"
+                    }
+                }
+            }
+        }
+
+        // Perfil de buffer rápido
+        items += "🎞 Buffer actual: ${p.bufferProfile.label} (cambiar)" to { showBufferDialog() }
+
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Red, Gluetun y VPN")
+            .setItems(items.map { it.first }.toTypedArray()) { _, idx -> items[idx].second() }
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun showBufferDialog() {
+        val all = BufferProfile.values()
+        val labels = all.map { (if (it == app.prefs.bufferProfile) "✓ " else "   ") + it.label }.toTypedArray()
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Colchón de vídeo (anti-tirones)")
+            .setItems(labels) { _, i ->
+                app.prefs.bufferProfile = all[i]
+                Toast.makeText(this, "Buffer: ${all[i].label}", Toast.LENGTH_SHORT).show()
+                lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
+            }
+            .show()
+    }
+
+    private fun runNetworkAction(progressText: String, action: () -> String) {
+        val dlg = AlertDialog.Builder(this, Ui.DIALOG).setMessage(progressText).setCancelable(false).show()
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching(action).getOrElse { "Error: ${it.message}" } }
+            dlg.dismiss()
+            updateNetButtonLabel()
+            lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
+            AlertDialog.Builder(this@MainActivity, Ui.DIALOG)
+                .setTitle("Red / VPN")
+                .setMessage(result)
+                .setPositiveButton("Vale", null)
+                .show()
+        }
+    }
+
+    // ---------- Ajustes + Código QR ----------
+
+    private fun showSettingsQrDialog() {
+        val url = settingsUrl()
+        val box = vbox().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+        }
+        val qrWrap = hbox().apply { gravity = Gravity.CENTER }
+        runCatching { QrCode.toBitmap("$url/mando", 280) }.getOrNull()?.let { bmp ->
+            val col = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
+            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(180), dp(180)))
+            col.addView(text(13f, Ui.MUTED).apply { text = "Mando en directo (/mando)"; setPadding(0, dp(6), 0, 0) })
+            qrWrap.addView(col.margins(r = dp(24)))
+        }
+        runCatching { QrCode.toBitmap(url, 280) }.getOrNull()?.let { bmp ->
+            val col = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
+            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(180), dp(180)))
+            col.addView(text(13f, Ui.MUTED).apply { text = "Ajustes y canales"; setPadding(0, dp(6), 0, 0) })
+            qrWrap.addView(col)
+        }
+        box.addView(qrWrap)
+        box.addView(
+            text(15f, Ui.FG).apply {
+                text = "\nDirección web (misma wifi): $url\n" +
+                    "PIN para exportar claves: ${app.prefs.sessionPin}\n" +
+                    "Retardo radio: ${fmtSec(app.prefs.delay)} s  ·  Audio: ${app.prefs.audioMixMode.label}\n" +
+                    "Buffer: ${app.prefs.bufferProfile.label}  ·  AFR 50/60 Hz: ${if (app.prefs.autoFrameRate) "Sí" else "No"}\n" +
+                    "Canales emparejados: ${app.prefs.mappingCount()}  ·  v${Updater.installedName(this@MainActivity)}"
+                setLineSpacing(0f, 1.25f)
+            },
+        )
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("Ajustes y mando móvil")
+            .setView(box)
+            .setPositiveButton("Vale", null)
+            .setNeutralButton("Buscar actualización") { _, _ -> checkUpdate(silent = false) }
+            .show()
+    }
+
+    // ---------- Lista de partidos con secciones EN DIRECTO / HOY / MAÑANA ----------
+
+    private fun rebuildSportChips(all: List<Match>) {
+        val sports = all.map { it.sport }.filter { it.isNotBlank() }.distinct().sorted()
+        sportBar.removeAllViews()
+        if (sports.size <= 1) {
+            selectedSport = null
+            return
+        }
+        if (selectedSport != null && selectedSport !in sports) selectedSport = null
+        val options = listOf<String?>(null) + sports
+        for (sp in options) {
+            val active = selectedSport == sp
+            val c = chip(sp ?: "Todos", active) {
+                selectedSport = sp
+                showMatches(lastAll)
+            }
+            sportBar.addView(c.margins(r = dp(8)))
+        }
+    }
+
     private fun showMatches(all: List<Match>) {
         lastAll = all
         if (::filterBtn.isInitialized) filterBtn.text = filterLabel()
@@ -214,49 +454,70 @@ class MainActivity : Activity() {
         val teams = Follow.parse(p.team)
         val leagues = Follow.parse(p.leagues)
         val sportsSel = p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
         var ms = all.filter { sportsSel.isEmpty() || it.sport in sportsSel }
         if (p.onlyTeams && (teams.isNotEmpty() || leagues.isNotEmpty())) {
             ms = ms.filter { Follow.followsTeam(teams, it) || Follow.followsLeague(leagues, it) }
         }
-        // Tus equipos, primero
-        val mine = ms.filter { Follow.followsTeam(teams, it) }
-        val sorted = mine + (ms - mine.toSet())
+        rebuildSportChips(ms)
+        if (selectedSport != null) {
+            ms = ms.filter { it.sport == selectedSport }
+        }
+
+        val now = Clock.madrid()
+        val today = Schedule.formatDate(now)
+        val mineSet = ms.filter { Follow.followsTeam(teams, it) }.toSet()
+
+        fun orderByMine(l: List<Match>): List<Match> {
+            val m1 = l.filter { it in mineSet }
+            return m1 + l.filterNot { it in mineSet }
+        }
+
+        val liveList = orderByMine(ms.filter { it.isLive(now) })
+        val todayUpcoming = orderByMine(ms.filter { it.date == today && !it.isLive(now) })
+        val tomorrowList = orderByMine(ms.filter { it.date != today })
+
+        val rows = ArrayList<Row>()
+        if (liveList.isNotEmpty()) {
+            rows += Row.Section("●  EN DIRECTO AHORA (${liveList.size})", live = true)
+            liveList.forEach { m -> rows += Row.Item(m, m in mineSet, m.liveProgress(now), mappedCount(m)) }
+        }
+        if (todayUpcoming.isNotEmpty()) {
+            rows += Row.Section("HOY (${todayUpcoming.size})", live = false)
+            todayUpcoming.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m)) }
+        }
+        if (tomorrowList.isNotEmpty()) {
+            rows += Row.Section("MAÑANA (${tomorrowList.size})", live = false)
+            tomorrowList.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m)) }
+        }
+
         val hadFocus = list.focusedChild != null || currentFocus === filterBtn
-        adapter.submit(sorted, mine.toSet())
-        list.scrollToPosition(0)
-        if (sorted.isNotEmpty() && !hadFocus) list.post { list.getChildAt(0)?.requestFocus() }
-        help.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE
-        if (sorted.isEmpty()) help.text = if (p.onlyTeams) "Hoy y mañana no hay nada de lo que sigues. Pulsa «★ Lo que sigo» arriba para ver todos los partidos, o «Ver un canal»."
-            else "No hay partidos para hoy ni mañana. Pulsa «Ver un canal» para elegir uno de tu lista."
+        adapter.submit(rows)
+        if (rows.isNotEmpty() && !hadFocus) {
+            val firstIdx = rows.indexOfFirst { it is Row.Item }.coerceAtLeast(0)
+            list.post { list.findViewHolderForAdapterPosition(firstIdx)?.itemView?.requestFocus() }
+        }
+        help.visibility = if (ms.isEmpty()) View.VISIBLE else View.GONE
+        if (ms.isEmpty()) {
+            help.text = if (p.onlyTeams) {
+                "Hoy y mañana no hay nada de lo que sigues. Pulsa «★ Lo que sigo» arriba para ver todos los partidos, o «Ver canal»."
+            } else {
+                "No hay partidos para hoy ni mañana. Pulsa «Ver canal» para elegir uno de tu lista."
+            }
+        }
     }
 
-    private fun showSettingsHelp() {
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Ajustes")
-            .setMessage(
-                "Abre esta dirección en el navegador del móvil (misma wifi):\n\n${settingsUrl()}\n\n" +
-                    "Retardo actual de la radio: ${fmtSec(app.prefs.delay)} s\n" +
-                    "Canales emparejados: ${app.prefs.mappingCount()}\n" +
-                    "Versión instalada: ${Updater.installedName(this)}"
-            )
-            .setPositiveButton("Vale", null)
-            .setNeutralButton("Buscar actualización") { _, _ -> checkUpdate(silent = false) }
-            .show()
-    }
+    private fun mappedCount(m: Match): Int = m.refs.count { app.prefs.mapping(it) != null }
 
     // ---------- Actualizaciones desde GitHub ----------
 
-    private lateinit var updateBtn: android.widget.Button
-    private var pendingUpdate: Updater.Release? = null
-
-    /** Mira si hay una versión nueva publicada. [silent]: al abrir la app no dice nada si no la hay. */
     private fun checkUpdate(silent: Boolean) {
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { Updater.latest() } }
             val rel = r.getOrNull()
             if (rel != null && rel.versionCode > Updater.installedCode(this@MainActivity)) {
                 pendingUpdate = rel
-                updateBtn.text = "⬆ Actualizar a ${rel.versionName}"
+                updateBtn.text = "⬆ v${rel.versionName}"
                 updateBtn.visibility = View.VISIBLE
                 if (!silent || app.prefs.lastOfferedUpdate != rel.versionCode) {
                     app.prefs.lastOfferedUpdate = rel.versionCode
@@ -283,12 +544,10 @@ class MainActivity : Activity() {
         if (!Updater.canInstall(this)) {
             AlertDialog.Builder(this, Ui.DIALOG)
                 .setTitle("Falta un permiso")
-                .setMessage("Para instalar la actualización, Sincro TV necesita permiso para instalar apps.\n\n" +
-                    "Actívalo en la pantalla que se abre ahora (o en Ajustes → Mi Fire TV → Opciones para desarrolladores → " +
-                    "Instalar apps desconocidas → Sincro TV) y vuelve a pulsar «Actualizar».")
+                .setMessage("Sincro TV necesita permiso para instalar apps desconocidas.\n\nActívalo en Ajustes → Mi Fire TV → Opciones para desarrolladores → Instalar apps desconocidas → Sincro TV.")
                 .setPositiveButton("Abrir ajustes") { _, _ ->
                     if (!Updater.openInstallPermission(this)) {
-                        AlertDialog.Builder(this, Ui.DIALOG).setMessage("Este Fire TV no tiene esa pantalla. Actívalo a mano en Ajustes → Mi Fire TV → Opciones para desarrolladores → Instalar apps desconocidas.")
+                        AlertDialog.Builder(this, Ui.DIALOG).setMessage("Actívalo manualmente en Ajustes → Mi Fire TV → Opciones para desarrolladores.")
                             .setPositiveButton("Vale", null).show()
                     }
                 }
@@ -310,51 +569,54 @@ class MainActivity : Activity() {
         }
     }
 
-    /** [site] = clave del canal de la guía ("#código" o nombre); [siteName] = su nombre para enseñarlo. */
+    // ---------- Selección de candidatos y apertura del reproductor ----------
+
     private class Cand(val site: String, val siteName: String, val ch: Channel, val score: Double)
 
-    /** Mejores canales de tu lista para un partido: primero los ya emparejados, luego los más parecidos. */
     private fun candidatesFor(m: Match): List<Cand> {
         val idx = app.playlist.index()
         val countries = Stations.countryIndex(filesDir)
         val out = ArrayList<Cand>()
-        // Uno por cada canal de la guía: el emparejado o, si no, el más parecido de tu lista
         for ((i, name) in m.channels.withIndex()) {
             val ref = m.refs[i]
-            // País del canal: por su código (exacto) o por el nombre
             val country = countries[ref] ?: Countries.ofStationName(name)
-            // Todos los que hayas asignado en la página «Canales» (o elegido antes)
             val mapped = app.prefs.mappings(ref)
             if (mapped.isNotEmpty()) { mapped.forEach { out += Cand(ref, name, it, 10.0) }; continue }
-            // Sin asignar: todas sus variantes claras del país correcto o, si no hay, el más parecido
             val clear = AutoAssign.clearMatches(idx, name, country)
             if (clear.isNotEmpty()) { clear.forEach { out += Cand(ref, name, it, 9.0) }; continue }
             idx.rank(name, 1, countryId = country).firstOrNull()?.let { (ch, sc) -> out += Cand(ref, name, ch, sc) }
         }
-        // Primero lo asignado (en el orden de la guía y el tuyo), luego lo encontrado automáticamente
         return out.distinctBy { it.ch.url }.sortedByDescending { if (it.score >= 10.0) 10.0 else it.score }
     }
-
-    private var searching = false
 
     private fun onMatch(m: Match, forceChoose: Boolean) {
         if (forceChoose) { chooseManually(m, true); return }
         if (searching) return
         searching = true
-        val toast = android.widget.Toast.makeText(this, "Buscando el canal…", android.widget.Toast.LENGTH_SHORT).also { it.show() }
+        val toast = Toast.makeText(this, "Buscando canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
         scope.launch {
             try {
-                if (app.playlist.channels.isEmpty()) withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
+                if (app.playlist.isEmpty()) withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
                 val cands = withContext(Dispatchers.Default) { candidatesFor(m) }
                 toast.cancel()
                 val good = cands.filter { it.score >= 0.6 }
                 if (good.isNotEmpty() && good[0].score >= 0.8) {
-                    // Canal claro: se pone directamente; si no funciona, se prueban los siguientes
-                    startActivity(PlayerActivity.intent(this@MainActivity, good.map { it.ch }, good.map { it.site }, good.map { it.siteName }, m.title, auto = good[0].score < 10.0))
+                    startActivity(
+                        PlayerActivity.intent(
+                            this@MainActivity,
+                            good.map { it.ch },
+                            good.map { it.site },
+                            good.map { it.siteName },
+                            m.title,
+                            auto = good[0].score < 10.0,
+                        ),
+                    )
                 } else {
                     chooseManually(m, false, cands.firstOrNull()?.let { it.site to it.siteName })
                 }
-            } finally { searching = false }
+            } finally {
+                searching = false
+            }
         }
     }
 
@@ -377,13 +639,23 @@ class MainActivity : Activity() {
         }
     }
 
-    /** [site] = clave del canal de la guía; [siteName] = su nombre (para buscar y para enseñarlo). */
     private fun openPicker(site: String?, siteName: String?, title: String?) {
-        startActivity(Intent(this, ChannelPickerActivity::class.java).putExtra("site", site).putExtra("siteName", siteName).putExtra("title", title))
+        startActivity(
+            Intent(this, ChannelPickerActivity::class.java)
+                .putExtra("site", site)
+                .putExtra("siteName", siteName)
+                .putExtra("title", title),
+        )
     }
 
     private fun play(ch: Channel, title: String) {
         startActivity(PlayerActivity.intent(this, ch, title))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateNetButtonLabel()
+        if (lastAll.isNotEmpty()) showMatches(lastAll)
     }
 
     override fun onDestroy() {
@@ -393,23 +665,62 @@ class MainActivity : Activity() {
             app.onConfigChanged = null
             app.radio.stop()
             app.server?.stop(); app.server = null
-            thread { app.vpn.down() }
+            val t = thread(name = "vpn-shutdown") { app.vpn.down() }
+            try { t.join(1500) } catch (_: Exception) { }
         }
     }
 
-    private inner class MatchAdapter : RecyclerView.Adapter<MatchAdapter.VH>() {
-        private var items = listOf<Match>()
-        private var mine = setOf<Match>()
+    // ---------- Adapter con DiffUtil ----------
 
-        fun submit(list: List<Match>, mine: Set<Match> = emptySet()) {
-            items = list; this.mine = mine
-            notifyDataSetChanged()
+    private sealed class Row {
+        data class Section(val label: String, val live: Boolean) : Row()
+        data class Item(val m: Match, val mine: Boolean, val live: Pair<Float, Int>?, val mapped: Int) : Row()
+    }
+
+    private inner class MatchAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        private var items = listOf<Row>()
+
+        fun submit(newList: List<Row>) {
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = items.size
+                override fun getNewListSize() = newList.size
+                override fun areItemsTheSame(o: Int, n: Int): Boolean {
+                    val a = items[o]; val b = newList[n]
+                    return when {
+                        a is Row.Section && b is Row.Section -> a.label.substringBefore('(') == b.label.substringBefore('(')
+                        a is Row.Item && b is Row.Item -> a.m.date == b.m.date && a.m.time == b.m.time && a.m.title == b.m.title
+                        else -> false
+                    }
+                }
+                override fun areContentsTheSame(o: Int, n: Int) = items[o] == newList[n]
+            })
+            items = newList
+            diff.dispatchUpdatesTo(this)
         }
 
-        inner class VH(val row: LinearLayout, val time: TextView, val title: TextView, val sub: TextView) : RecyclerView.ViewHolder(row)
+        override fun getItemViewType(position: Int) = if (items[position] is Row.Section) 0 else 1
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+        inner class SecVH(val tv: TextView) : RecyclerView.ViewHolder(tv)
+
+        inner class MatchVH(
+            val row: LinearLayout,
+            val time: TextView,
+            val liveBadge: TextView,
+            val progress: ProgressBar,
+            val title: TextView,
+            val mappedBadge: TextView,
+            val sub: TextView,
+        ) : RecyclerView.ViewHolder(row)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val ctx = parent.context
+            if (viewType == 0) {
+                val tv = ctx.text(13f, Ui.MUTED, bold = true).apply {
+                    setPadding(ctx.dp(8), ctx.dp(12), ctx.dp(8), ctx.dp(4))
+                    isFocusable = false
+                }
+                return SecVH(tv)
+            }
             val row = ctx.hbox().apply {
                 setBackgroundResource(R.drawable.item_bg)
                 isFocusable = true
@@ -418,44 +729,76 @@ class MainActivity : Activity() {
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { setMargins(0, ctx.dp(4), 0, ctx.dp(4)) }
             }
-            val time = ctx.text(22f, Ui.ACCENT, bold = true, mono = true)
-            row.addView(time, lp(ctx.dp(170)))
+            val leftCol = ctx.vbox().apply { gravity = Gravity.CENTER_VERTICAL }
+            val time = ctx.text(20f, Ui.ACCENT, bold = true, mono = true)
+            val liveBadge = ctx.badge("● EN VIVO", Ui.LIVE).apply { visibility = View.GONE }
+            val progress = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                visibility = View.GONE
+                progressDrawable = GradientDrawable().apply {
+                    setColor(Ui.LIVE)
+                    cornerRadius = ctx.dp(4).toFloat()
+                }
+            }
+            leftCol.addView(time)
+            leftCol.addView(liveBadge.margins(t = ctx.dp(4)))
+            leftCol.addView(progress, lp(ctx.dp(110), ctx.dp(4)).apply { setMargins(0, ctx.dp(5), 0, 0) })
+            row.addView(leftCol, lp(ctx.dp(150)))
+
             val col = ctx.vbox()
-            val title = ctx.text(22f, bold = true)
-            val sub = ctx.text(15f, Ui.MUTED).apply { maxLines = 2 }
-            col.addView(title); col.addView(sub)
+            val topLine = ctx.hbox()
+            val title = ctx.text(21f, bold = true)
+            val mappedBadge = ctx.badge("", Ui.OK).apply { visibility = View.GONE }
+            topLine.addView(title, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            topLine.addView(mappedBadge.margins(l = ctx.dp(8)))
+            val sub = ctx.text(14.5f, Ui.MUTED).apply { maxLines = 2; setPadding(0, ctx.dp(3), 0, 0) }
+            col.addView(topLine)
+            col.addView(sub)
             row.addView(col, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            return VH(row, time, title, sub)
+            return MatchVH(row, time, liveBadge, progress, title, mappedBadge, sub)
         }
 
         override fun getItemCount() = items.size
 
-        override fun onBindViewHolder(h: VH, position: Int) {
-            val m = items[position]
-            h.time.text = "${dayLabel(m.date)} ${m.time}"
-            val mine = m in this.mine
-            h.title.text = if (mine) Ui.starred(m.title) else m.title
-            val refs = m.refs
-            val chans = m.channels.withIndex().joinToString(", ") { (i, s) -> if (app.prefs.mapping(refs[i]) != null) "✓ $s" else s }
-            val shown = if (m.channels.size > 6) chans.split(", ").take(6).joinToString(", ") + " y ${m.channels.size - 6} más" else chans
-            val comp = if (m.isFootball) m.competition else "${m.sport} · ${m.competition}"
-            h.sub.text = listOf(comp, shown.ifBlank { "Sin canal en la guía" }).filter { it.isNotBlank() }.joinToString("   ·   ")
-            h.row.setOnClickListener { onMatch(m, false) }
-            h.row.setOnLongClickListener { onMatch(m, true); true }
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val r = items[position]) {
+                is Row.Section -> {
+                    val h = holder as SecVH
+                    h.tv.text = r.label
+                    h.tv.setTextColor(if (r.live) Ui.LIVE else Ui.MUTED)
+                }
+                is Row.Item -> {
+                    val h = holder as MatchVH
+                    val m = r.m
+                    h.time.text = m.time
+                    if (r.live != null) {
+                        h.liveBadge.visibility = View.VISIBLE
+                        h.liveBadge.text = "● EN VIVO · ${r.live.second}'"
+                        h.progress.visibility = View.VISIBLE
+                        h.progress.progress = (r.live.first * 100).toInt().coerceIn(4, 100)
+                    } else {
+                        h.liveBadge.visibility = View.GONE
+                        h.progress.visibility = View.GONE
+                    }
+                    h.title.text = if (r.mine) Ui.starred(m.title) else m.title
+                    if (r.mapped > 0) {
+                        h.mappedBadge.visibility = View.VISIBLE
+                        h.mappedBadge.text = "✓ ${r.mapped}"
+                    } else {
+                        h.mappedBadge.visibility = View.GONE
+                    }
+                    val refs = m.refs
+                    val chans = m.channels.withIndex().joinToString(", ") { (i, s) ->
+                        if (app.prefs.mapping(refs[i]) != null) "✓ $s" else s
+                    }
+                    val shown = if (m.channels.size > 6) chans.split(", ").take(6).joinToString(", ") + " y ${m.channels.size - 6} más" else chans
+                    val comp = if (m.isFootball) m.competition else "${m.sport} · ${m.competition}"
+                    h.sub.text = listOf(comp, shown.ifBlank { "Sin canal en la guía" }).filter { it.isNotBlank() }.joinToString("   ·   ")
+                    h.row.setOnClickListener { onMatch(m, false) }
+                    h.row.setOnLongClickListener { onMatch(m, true); true }
+                }
+            }
         }
-    }
-
-    private val dayFmt = java.text.SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("Europe/Madrid") }
-    private fun dayLabel(date: String): String {
-        val now = Clock.madrid()
-        if (dayFmt.format(now.time) == date) return "Hoy"
-        now.add(java.util.Calendar.DAY_OF_YEAR, 1)
-        return if (dayFmt.format(now.time) == date) "Mañana" else date.take(5)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        adapter.notifyDataSetChanged() // refresca las marcas ✓ al volver del selector
     }
 
     companion object {

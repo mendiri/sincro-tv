@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sincro TV · Ajustes</title>
+  <link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<nav class="top">
+  <span class="brand">Sincro TV</span>
+  <a href="/mando">Mando</a>
+  <a href="/canales">Canales</a>
+  <a href="/" class="on">Ajustes</a>
+</nav>
+
+<main>
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <b id="verTitle">Sincro TV 2.0</b>
+        <div id="summary" class="hint">Cargando configuración…</div>
+      </div>
+      <a href="/mando" style="text-decoration:none"><button class="pri">Abrir mando →</button></a>
+    </div>
+  </div>
+
+  <form id="f" style="display:grid;gap:14px">
+    <div class="card">
+      <b>Lista IPTV (M3U o Xtream Codes)</b>
+      <label for="m3u">Enlace M3U <span id="m3uOk" class="ok"></span></label>
+      <input id="m3u" inputmode="url" placeholder="Deja vacío para conservar la actual">
+      <p class="hint">O bien, introduce servidor, usuario y contraseña (Xtream Codes):</p>
+      <input id="xsrv" inputmode="url" placeholder="Servidor (ej. http://iptv.example.com:8080)">
+      <div class="grid2">
+        <input id="xusr" placeholder="Usuario" autocapitalize="off" autocomplete="off">
+        <input id="xpwd" placeholder="Contraseña" autocapitalize="off" autocomplete="off">
+      </div>
+    </div>
+
+    <div class="card">
+      <b>Red, Raspberry (Gluetun) y VPN</b>
+      <label for="networkMode">Modo de red para IPTV</label>
+      <select id="networkMode">
+        <option value="auto">Automático: Raspberry Gluetun (recomendado) → VPN Fire TV si falla</option>
+        <option value="gluetun">Solo Raspberry (Gluetun)</option>
+        <option value="wireguard">Solo VPN WireGuard en el Fire TV</option>
+        <option value="direct">Directo sin VPN</option>
+      </select>
+      <label for="proxy">Proxy HTTP de Gluetun (puerto 8888)</label>
+      <input id="proxy" inputmode="url" placeholder="192.168.0.12:8888">
+      <label for="gluetunControl">Control Server de Gluetun (opcional, por defecto mismo host:8000)</label>
+      <input id="gluetunControl" inputmode="url" placeholder="192.168.0.12:8000">
+      <label for="gluetunApiKey">Clave API de Gluetun (opcional, si usas X-API-Key)</label>
+      <input id="gluetunApiKey" placeholder="Vacío si no usa autenticación" autocomplete="off">
+      <div class="row">
+        <button type="button" onclick="testGluetun()">🔍 Probar Gluetun</button>
+        <button type="button" class="pri" onclick="restartGluetun()">🔄 Rotar servidor VPN</button>
+      </div>
+      <div id="gluetunMsg" class="hint"></div>
+    </div>
+
+    <div class="card">
+      <b>Perfiles WireGuard en el Fire TV (Proton VPN)</b>
+      <p class="hint">Puedes subir varios ficheros <code>.conf</code> (España, Francia, Países Bajos, Suiza…) y elegir el más rápido desde la tele o el móvil.</p>
+      <div id="vpnList" style="display:grid;gap:6px"></div>
+      <div class="row">
+        <button type="button" onclick="pingProfiles()">⚡ Medir latencia</button>
+      </div>
+      <div id="pingMsg" class="hint"></div>
+      <label for="wgName">Añadir nuevo perfil .conf</label>
+      <input id="wgName" placeholder="Nombre (ej. Proton Francia, opcional)">
+      <input id="wgfile" type="file" accept=".conf,text/plain,application/octet-stream">
+      <textarea id="wg" placeholder="[Interface]&#10;PrivateKey = …&#10;&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = …:51820"></textarea>
+      <button type="button" class="pri" onclick="addProfile()">Añadir perfil VPN</button>
+      <div id="vpnAddMsg" class="hint"></div>
+    </div>
+
+    <div class="card">
+      <b>Vídeo, anti-tirones y sonido (Fire TV Stick 4K Max)</b>
+      <label for="bufferProfile">Colchón de vídeo (buffer ExoPlayer)</label>
+      <select id="bufferProfile">
+        <option value="low">Baja latencia (5 s) — menos retraso, más sensible a cortes</option>
+        <option value="balanced">Equilibrado (12 s) — recomendado para Gluetun / IPTV</option>
+        <option value="high">Anti-tirones máximo (22 s) — ideal si hay microcortes</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="autoFrameRate"> Auto Frame Rate (cambia la TV a 50 Hz en partidos europeos para quitar tirones)</label>
+      <label class="chk"><input type="checkbox" id="showStats"> Mostrar estadísticas técnicas (fps, Hz, códec, buffer, red)</label>
+      <label for="audioMixMode">Modo de sonido por defecto</label>
+      <select id="audioMixMode">
+        <option value="radio">Solo radio</option>
+        <option value="ambient">Radio + sonido ambiente del estadio</option>
+        <option value="tv">Solo tele</option>
+      </select>
+      <label for="ambientVolume">Volumen del ambiente estadio (%): <span id="ambVal">18</span>%</label>
+      <input id="ambientVolume" type="range" min="5" max="50" value="18" oninput="$('ambVal').textContent=this.value">
+      <label class="chk"><input type="checkbox" id="autoAdjust"> Reajustar la radio automáticamente si la imagen se congela o reconecta</label>
+    </div>
+
+    <div class="card">
+      <b>Emisora de radio</b>
+      <div id="presetBtns" class="row"></div>
+      <label for="radioName">Nombre de la emisora</label>
+      <input id="radioName">
+      <label for="radioUrl">URL del stream</label>
+      <input id="radioUrl" inputmode="url">
+    </div>
+
+    <div class="card">
+      <b>Guía deportiva y filtros</b>
+      <label class="chk"><input type="checkbox" id="onlyTeams"> Mostrar solo lo que sigo (mis ligas y equipos)</label>
+      <label for="leagues">Ligas que sigues («Deporte: Liga», una por línea)</label>
+      <textarea id="leagues" style="min-height:180px;font-family:inherit;font-size:14px"></textarea>
+      <label for="team">Equipos y jugadores que sigues («Deporte: Nombre», con ★)</label>
+      <textarea id="team" style="min-height:180px;font-family:inherit;font-size:14px"></textarea>
+      <label>Deportes visibles (ninguno marcado = todos)</label>
+      <div id="sportsGrid" class="grid"></div>
+      <label>Países de Live Guide</label>
+      <div class="row">
+        <button type="button" onclick="toggleCountries(true)">Marcar todos</button>
+        <button type="button" onclick="toggleCountries(false)">Quitar todos</button>
+      </div>
+      <div id="countriesGrid" class="grid"></div>
+      <label for="guide">Fuente de programación</label>
+      <select id="guide">
+        <option value="liveguide">Live Guide (todos los deportes)</option>
+        <option value="futbolenlatv">futbolenlatv.es (solo fútbol, canales españoles)</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="clearMaps"> Olvidar todas las asignaciones de canales al guardar</label>
+    </div>
+
+    <button type="submit" class="pri big">Guardar cambios</button>
+    <div id="msg"></div>
+  </form>
+
+  <div class="card">
+    <b>Copia de seguridad (compatible con v1.26 y v2.0)</b>
+    <label class="chk"><input type="checkbox" id="expSecrets"> Incluir lista IPTV y claves VPN (pide PIN mostrado en la tele)</label>
+    <input id="expPin" inputmode="numeric" maxlength="4" placeholder="PIN de 4 dígitos (ver «Ajustes · QR» en la tele)" style="display:none">
+    <button type="button" onclick="exportBackup()">Exportar configuración (.json)</button>
+    <label for="impFile">Importar copia (.json)</label>
+    <input type="file" id="impFile" accept=".json,application/json">
+    <button type="button" onclick="importBackup()">Importar configuración</button>
+    <div id="impMsg" class="hint"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let cfg = null;
+
+$('expSecrets').addEventListener('change', e => {
+  $('expPin').style.display = e.target.checked ? '' : 'none';
+});
+$('wgfile').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $('wg').value = await f.text();
+  if (!$('wgName').value.trim()) $('wgName').value = f.name.replace(/\.conf$/i, '');
+});
+
+function toggleCountries(on) {
+  document.querySelectorAll('input[name=country]').forEach(c => c.checked = on);
+}
+
+async function load() {
+  cfg = await (await fetch('/api/config')).json();
+  $('verTitle').textContent = 'Sincro TV v' + (cfg.version || '2.0');
+  $('summary').textContent = (cfg.routeLabel || '') + ' · ' + (cfg.channelCount || 0) + ' canales · ' + (cfg.mappingCount || 0) + ' emparejados';
+  $('m3uOk').textContent = cfg.hasM3u ? '· guardada' : '';
+  $('networkMode').value = cfg.networkMode || 'auto';
+  $('proxy').value = cfg.proxy || '';
+  $('gluetunControl').value = cfg.gluetunControl || '';
+  $('bufferProfile').value = cfg.bufferProfile || 'balanced';
+  $('autoFrameRate').checked = !!cfg.autoFrameRate;
+  $('showStats').checked = !!cfg.showStats;
+  $('audioMixMode').value = cfg.audioMixMode || 'radio';
+  $('ambientVolume').value = cfg.ambientVolume || 18;
+  $('ambVal').textContent = cfg.ambientVolume || 18;
+  $('autoAdjust').checked = !!cfg.autoAdjust;
+  $('radioName').value = cfg.radioName || '';
+  $('radioUrl').value = cfg.radioUrl || '';
+  $('onlyTeams').checked = !!cfg.onlyTeams;
+  $('leagues').value = cfg.leagues || '';
+  $('team').value = cfg.team || '';
+  $('guide').value = cfg.guide || 'liveguide';
+
+  $('presetBtns').innerHTML = (cfg.radioPresets || []).map(p =>
+    '<button type="button" onclick="$(\'radioName\').value=' + JSON.stringify(p.name) + ';$(\'radioUrl\').value=' + JSON.stringify(p.url) + '">' + esc(p.name) + '</button>'
+  ).join('');
+
+  const spSel = new Set(cfg.sportsSelected || []);
+  $('sportsGrid').innerHTML = (cfg.sportsKnown || []).map(s =>
+    '<label class="chk"><input type="checkbox" name="sport" value="' + esc(s) + '"' + (spSel.has(s) ? ' checked' : '') + '> ' + esc(s) + '</label>'
+  ).join('');
+
+  const coSel = new Set(cfg.countriesSelected || []);
+  $('countriesGrid').innerHTML = (cfg.countriesAll || []).map(c =>
+    '<label class="chk"><input type="checkbox" name="country" value="' + esc(c.id) + '"' + (coSel.has(c.id) ? ' checked' : '') + '> ' + esc(c.name) + '</label>'
+  ).join('');
+
+  paintProfiles(cfg.vpnProfiles || []);
+}
+
+function paintProfiles(list) {
+  if (!list.length) {
+    $('vpnList').innerHTML = '<p class="hint">No hay perfiles WireGuard guardados en el Fire TV.</p>';
+    return;
+  }
+  $('vpnList').innerHTML = list.map(p =>
+    '<div class="item"><div class="t"><b>' + (p.active ? '🔒 ' : '') + esc(p.name) + '</b><small>' + esc(p.endpoint || '') + '</small></div>' +
+    (p.active ? '<span class="pill ok">Activo</span>' : '<button type="button" class="pri" onclick="selectProfile(' + JSON.stringify(p.id) + ')">Usar</button>') +
+    '<button type="button" onclick="delProfile(' + JSON.stringify(p.id) + ')">✕</button></div>'
+  ).join('');
+}
+
+async function addProfile() {
+  const conf = $('wg').value.trim();
+  if (!conf) { $('vpnAddMsg').textContent = 'Pega o selecciona un fichero .conf primero.'; return; }
+  $('vpnAddMsg').textContent = 'Guardando perfil…';
+  const j = await (await fetch('/api/vpn/profiles', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: $('wgName').value.trim(), conf})
+  })).json();
+  $('vpnAddMsg').textContent = j.report || 'Guardado.';
+  $('wg').value = ''; $('wgName').value = '';
+  load();
+}
+
+async function selectProfile(id) {
+  $('pingMsg').textContent = 'Activando perfil…';
+  const j = await (await fetch('/api/vpn/profiles/select', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
+  })).json();
+  $('pingMsg').textContent = j.ok ? ('Conectado a ' + j.name) : ('Error: ' + j.error);
+  load();
+}
+
+async function delProfile(id) {
+  if (!confirm('¿Eliminar este perfil WireGuard?')) return;
+  await fetch('/api/vpn/profiles/delete', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
+  });
+  load();
+}
+
+async function pingProfiles() {
+  $('pingMsg').textContent = 'Midiendo latencia de todos los perfiles…';
+  const j = await (await fetch('/api/vpn/profiles/ping')).json();
+  $('pingMsg').textContent = (j.results || []).map(r => r.name + ': ' + (r.ms < 0 ? 'sin respuesta' : (r.ms + ' ms'))).join(' · ');
+}
+
+async function testGluetun() {
+  $('gluetunMsg').textContent = 'Comprobando Gluetun…';
+  const j = await (await fetch('/api/vpn/gluetun/status')).json();
+  $('gluetunMsg').textContent = (j.controlReachable ? ('Control: ' + j.summary + ' · ') : '') + 'Proxy: ' + j.proxyTest + (j.error && !j.controlReachable ? (' (' + j.error + ')') : '');
+}
+
+async function restartGluetun() {
+  $('gluetunMsg').textContent = 'Reiniciando túnel VPN en Gluetun…';
+  const j = await (await fetch('/api/vpn/gluetun/restart', {method: 'POST', body: '{}'})).json();
+  $('gluetunMsg').textContent = j.ok ? ('Reconectado: ' + j.summary) : (j.error || 'Error');
+}
+
+function exportBackup() {
+  const sec = $('expSecrets').checked;
+  const pin = $('expPin').value.trim();
+  if (sec && pin.length < 4) { $('impMsg').textContent = 'Introduce el PIN de 4 dígitos que sale en «Ajustes · QR» de la tele.'; return; }
+  location.href = '/exportar' + (sec ? ('?secretos=1&pin=' + encodeURIComponent(pin)) : '');
+}
+
+async function importBackup() {
+  const f = $('impFile').files[0];
+  if (!f) { $('impMsg').textContent = 'Elige primero el fichero .json.'; return; }
+  $('impMsg').textContent = 'Importando…';
+  try {
+    const r = await fetch('/importar', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: await f.text()});
+    $('impMsg').textContent = await r.text();
+    load();
+  } catch (e) { $('impMsg').textContent = 'Error de conexión con el Fire TV.'; }
+}
+
+$('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('msg').textContent = 'Guardando y comprobando…';
+  const payload = {
+    m3u: $('m3u').value,
+    xsrv: $('xsrv').value, xusr: $('xusr').value, xpwd: $('xpwd').value,
+    networkMode: $('networkMode').value,
+    proxy: $('proxy').value,
+    gluetunControl: $('gluetunControl').value,
+    gluetunApiKey: $('gluetunApiKey').value,
+    bufferProfile: $('bufferProfile').value,
+    autoFrameRate: $('autoFrameRate').checked,
+    showStats: $('showStats').checked,
+    audioMixMode: $('audioMixMode').value,
+    ambientVolume: Number($('ambientVolume').value),
+    autoAdjust: $('autoAdjust').checked,
+    radioName: $('radioName').value,
+    radioUrl: $('radioUrl').value,
+    onlyTeams: $('onlyTeams').checked,
+    leagues: $('leagues').value,
+    team: $('team').value,
+    sports: [...document.querySelectorAll('input[name=sport]:checked')].map(x => x.value),
+    countries: [...document.querySelectorAll('input[name=country]:checked')].map(x => x.value),
+    guide: $('guide').value,
+    clearMaps: $('clearMaps').checked
+  };
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+    });
+    const j = await r.json();
+    $('msg').textContent = j.message || j.error || 'Guardado.';
+    ['m3u','xsrv','xusr','xpwd','gluetunApiKey'].forEach(id => $(id).value = '');
+    $('clearMaps').checked = false;
+    load();
+  } catch (err) {
+    $('msg').textContent = 'No se ha podido guardar: ¿sigue abierta Sincro TV en la tele?';
+  }
+});
+
+load();
+</script>
+</body>
+</html>

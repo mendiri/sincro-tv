@@ -12,10 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
-/**
- * Actualizaciones desde GitHub (github.com/mendiri/sincro-tv): mira la última versión publicada,
- * la descarga y abre el instalador de Android.
- */
+/** Actualizaciones automáticas desde GitHub Releases (github.com/mendiri/sincro-tv). */
 object Updater {
     const val REPO = "mendiri/sincro-tv"
     private const val API = "https://api.github.com/repos/$REPO/releases/latest"
@@ -25,13 +22,12 @@ object Updater {
     fun installedCode(ctx: Context): Int = try {
         @Suppress("DEPRECATION")
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionCode
-    } catch (e: Exception) { 0 }
+    } catch (_: Exception) { 0 }
 
     fun installedName(ctx: Context): String = try {
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: ""
-    } catch (e: Exception) { "" }
+    } catch (_: Exception) { "" }
 
-    /** Última versión publicada. Bloquea: llamar fuera del hilo principal. */
     fun latest(): Release {
         val req = Request.Builder().url(API).header("Accept", "application/vnd.github+json").header("User-Agent", "SincroTV").build()
         val body = Http.client.newCall(req).execute().use {
@@ -40,17 +36,19 @@ object Updater {
         }
         val o = JSONObject(body)
         val notes = o.optString("body")
-        // El número de versión va en la descripción de la publicación: "versionCode: 17"
         val code = Regex("versionCode:\\s*(\\d+)").find(notes)?.groupValues?.get(1)?.toInt()
             ?: throw IOException("La publicación no indica su versionCode")
         val assets = o.getJSONArray("assets")
         val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
             .firstOrNull { it.optString("name").endsWith(".apk") } ?: throw IOException("La publicación no tiene APK")
-        return Release(o.optString("tag_name").removePrefix("v"), code, apk.getString("browser_download_url"),
-            notes.lines().filterNot { it.startsWith("versionCode:") }.joinToString("\n").trim())
+        return Release(
+            o.optString("tag_name").removePrefix("v"),
+            code,
+            apk.getString("browser_download_url"),
+            notes.lines().filterNot { it.startsWith("versionCode:") }.joinToString("\n").trim(),
+        )
     }
 
-    /** Descarga el APK. [progress] recibe 0..100. Bloquea. */
     fun download(ctx: Context, r: Release, progress: (Int) -> Unit): File {
         val dir = File(ctx.cacheDir, "actualizaciones").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
         val f = File(dir, "SincroTV-${r.versionCode}.apk")
@@ -69,7 +67,10 @@ object Updater {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (total > 0) { val pc = (done * 100 / total).toInt(); if (pc != last) { last = pc; progress(pc) } }
+                        if (total > 0) {
+                            val pc = (done * 100 / total).toInt()
+                            if (pc != last) { last = pc; progress(pc) }
+                        }
                     }
                 }
             }
@@ -79,16 +80,13 @@ object Updater {
         return f
     }
 
-    /** ¿Puede esta app pedir instalar APKs? (Android 8+ pide permiso una vez) */
     fun canInstall(ctx: Context): Boolean = Build.VERSION.SDK_INT < 26 || ctx.packageManager.canRequestPackageInstalls()
 
-    /** Abre los ajustes para permitir instalar apps desde Sincro TV. Devuelve false si el Fire TV no tiene esa pantalla. */
     fun openInstallPermission(a: Activity): Boolean = try {
         a.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${a.packageName}")))
         true
-    } catch (e: Exception) { false }
+    } catch (_: Exception) { false }
 
-    /** Abre el instalador de Android con el APK descargado. */
     fun install(a: Activity, apk: File) {
         val uri = if (Build.VERSION.SDK_INT >= 24) FileProvider.getUriForFile(a, "${a.packageName}.actualizaciones", apk) else Uri.fromFile(apk)
         val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
