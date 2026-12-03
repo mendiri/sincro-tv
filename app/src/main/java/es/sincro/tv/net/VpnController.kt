@@ -40,6 +40,10 @@ class VpnController(private val ctx: Context) {
         val cfg = buildConfig(raw)
         state = backend.setState(tunnel, Tunnel.State.UP, cfg)
         activeConfHash = h
+        // Limpia sockets del interfaz anterior y da un respiro breve al handshake WireGuard
+        runCatching { es.sincro.tv.Http.client.connectionPool.evictAll() }
+        Net.resetClients()
+        try { Thread.sleep(350) } catch (_: Exception) { }
     }
 
     @Synchronized
@@ -54,6 +58,8 @@ class VpnController(private val ctx: Context) {
         try { state = backend.setState(tunnel, Tunnel.State.DOWN, null) } catch (_: Exception) { }
         state = Tunnel.State.DOWN
         activeConfHash = 0
+        runCatching { es.sincro.tv.Http.client.connectionPool.evictAll() }
+        Net.resetClients()
     }
 
     companion object {

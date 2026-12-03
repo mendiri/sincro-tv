@@ -113,7 +113,10 @@ object LiveGuide {
         val client = Http.client.newBuilder().cookieJar(jar).build()
 
         fun get(path: String): String = client.newCall(
-            Request.Builder().url(BASE + path).header("User-Agent", Http.WEB_UA).build(),
+            Request.Builder().url(BASE + path)
+                .header("User-Agent", Http.WEB_UA)
+                .header("Accept-Language", "es-ES,es;q=0.9")
+                .build(),
         ).execute().use {
             if (!it.isSuccessful) throw IOException("Live Guide respondió con error ${it.code}")
             it.body!!.string()
@@ -124,6 +127,9 @@ object LiveGuide {
             return client.newCall(
                 Request.Builder().url(BASE + path).post(body)
                     .header("User-Agent", Http.WEB_UA)
+                    .header("Accept-Language", "es-ES,es;q=0.9")
+                    .header("Referer", "$BASE/es")
+                    .header("Origin", BASE)
                     .header("X-Requested-With", "XMLHttpRequest")
                     .build(),
             ).execute().use { it.body?.string().orEmpty() }
@@ -183,6 +189,10 @@ object LiveGuide {
         }
         val d = dedupeRanked(events.map { it to (if (it in englishFormat) 1 else 0) } + programs.map { it to 2 })
         debug?.invoke("día $date: ${events.size} eventos + ${programs.size} de parrilla -> ${d.size}")
+        // Si la paginación AJAX falló por bloqueo de IP de VPN y apenas devolvió la cabecera del día, avisa para activar el respaldo
+        if (isoDate == null && consecutiveErrors >= 2 && d.size < 15) {
+            throw IOException("Live Guide bloqueó la paginación desde esta VPN (solo ${d.size} eventos)")
+        }
         return d
     }
 
@@ -265,11 +275,32 @@ object LiveGuide {
                 parts[0].trim(),
                 parts.getOrNull(1)?.trim().orEmpty(),
                 channels,
-                sport.ifBlank { "Fútbol" }.let { if (it.equals("Football", true)) "Fútbol" else it },
+                normalizeSportName(sport),
                 stations.map { it.second },
             )
         }
         return out
+    }
+
+    /** Traduce los nombres de deporte al español si la web respondió en inglés por estar conectada una VPN extranjera. */
+    fun normalizeSportName(raw: String): String {
+        val s = raw.trim()
+        if (s.isBlank()) return "Fútbol"
+        return when (s.lowercase()) {
+            "football", "soccer", "futbol", "fútbol" -> "Fútbol"
+            "basketball", "baloncesto" -> "Baloncesto"
+            "handball", "balonmano" -> "Balonmano"
+            "tennis", "tenis" -> "Tenis"
+            "ufc", "mma" -> "MMA"
+            "boxing", "boxeo" -> "Boxeo"
+            "motorsport", "motorsports", "motor", "formula 1", "motogp" -> "Motor"
+            "cycling", "ciclismo" -> "Ciclismo"
+            "volleyball", "voleibol" -> "Voleibol"
+            "ice hockey", "hockey", "hockey sobre hielo" -> "Hockey hielo"
+            "american football", "fútbol americano" -> "Fútbol americano"
+            "baseball", "béisbol" -> "Béisbol"
+            else -> s
+        }
     }
 
     fun to24h(s: String): String? {

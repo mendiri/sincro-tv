@@ -204,14 +204,43 @@ class MainActivity : Activity() {
 
         scope.launch {
             try {
-                if (p.networkMode != NetworkMode.DIRECT) {
-                    status.text = when (p.networkMode) {
-                        NetworkMode.GLUETUN, NetworkMode.AUTO -> "Comprobando Gluetun / VPN…"
-                        NetworkMode.WIREGUARD -> "Conectando VPN WireGuard…"
-                        NetworkMode.DIRECT -> ""
+                // 1. Descarga la guía PRIMERO (antes de levantar la VPN WireGuard interna),
+                //    así sport-tv-guide.live recibe tu IP directa y no sufre bloqueos/paginación cortada por la VPN!
+                status.text = "Actualizando la guía deportiva…"
+                guideNote = null
+                val matchesJob = async(Dispatchers.IO) {
+                    val first: () -> List<Match> = if (p.guide == "futbolenlatv") Schedule::fetch else LiveGuide::fetch
+                    val second: () -> List<Match> = if (p.guide == "futbolenlatv") LiveGuide::fetch else Schedule::fetch
+                    runCatching(first).recoverCatching { e1 ->
+                        second().also { guideNote = "guía de reserva (${e1.message})" }
                     }
+                }
+
+                // Si usamos Gluetun (no cambia la interfaz de red del Fire TV), podemos preparar red y lista en paralelo
+                val useLocalWg = p.networkMode == NetworkMode.WIREGUARD || (p.networkMode == NetworkMode.AUTO && p.proxy.isBlank())
+                val matches = if (useLocalWg) {
+                    matchesJob.await()
+                } else {
+                    if (p.networkMode != NetworkMode.DIRECT) {
+                        vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
+                    } else {
+                        withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
+                    }
+                    matchesJob.await()
+                }
+
+                matches.getOrNull()?.let { ms ->
+                    showMatches(ms)
+                    if (ms.isNotEmpty()) {
+                        withContext(Dispatchers.IO) { GuideCache.save(filesDir, ms) }
+                    }
+                }
+                lastMatches = matches
+
+                // 2. Si tocaba VPN WireGuard local, la levantamos AHORA (ya con la guía en pantalla!)
+                if (useLocalWg && p.networkMode != NetworkMode.DIRECT) {
+                    status.text = statusLine(matches, null) + "   ·   Conectando VPN…"
                     vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
-                    // Si cayó a WireGuard y falta consentimiento del sistema, pedirlo una vez
                     if (vpnError?.contains("permiso") == true) {
                         val consent = VpnService.prepare(this@MainActivity)
                         if (consent != null) {
@@ -220,15 +249,15 @@ class MainActivity : Activity() {
                             return@launch
                         }
                     }
-                } else {
-                    withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
                 }
                 updateNetButtonLabel()
                 app.startRadio()
 
-                status.text = "Actualizando la guía deportiva…"
+                // 3. Cargar / actualizar lista IPTV sobre la ruta VPN/Gluetun ya lista
+                lastPlaylist = null
                 var lastPlaylistMsg = "Cargando lista IPTV…"
-                val playlistJob = async(Dispatchers.IO) {
+                status.text = statusLine(matches, null) + "   ·   $lastPlaylistMsg"
+                val playlist = withContext(Dispatchers.IO) {
                     runCatching {
                         app.playlist.ensureLoaded(p.m3u, force) { msg ->
                             lastPlaylistMsg = msg
@@ -241,20 +270,6 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                guideNote = null
-                val matches = withContext(Dispatchers.IO) {
-                    val first: () -> List<Match> = if (p.guide == "futbolenlatv") Schedule::fetch else LiveGuide::fetch
-                    val second: () -> List<Match> = if (p.guide == "futbolenlatv") LiveGuide::fetch else Schedule::fetch
-                    runCatching(first).recoverCatching { e1 -> second().also { guideNote = "guía de reserva (${e1.message})" } }
-                }
-                matches.getOrNull()?.let { ms ->
-                    showMatches(ms)
-                    withContext(Dispatchers.IO) { GuideCache.save(filesDir, ms) }
-                }
-                lastMatches = matches
-                lastPlaylist = null
-                status.text = statusLine(matches, null) + "   ·   $lastPlaylistMsg"
-                val playlist = playlistJob.await()
                 lastPlaylist = playlist
                 status.text = statusLine(matches, playlist)
                 updateNetButtonLabel()
@@ -288,8 +303,10 @@ class MainActivity : Activity() {
             )
         }
         parts += "Buffer: ${p.bufferProfile.label}"
-        parts += (if (p.guide == "futbolenlatv") "futbolenlatv.es" else "Live Guide") +
-            (if (p.onlyTeams) " (Lo que sigo)" else "")
+        val totalGuide = matches.getOrNull()?.size
+        val guideCountStr = if (totalGuide != null) " ($totalGuide eventos)" else ""
+        parts += (if (p.guide == "futbolenlatv") "futbolenlatv.es" else "Live Guide") + guideCountStr +
+            (if (p.onlyTeams) " · Lo que sigo" else "")
         guideNote?.let { parts += it }
         if (Clock.wrong) parts += "Reloj ${Clock.describe()}: hora internet"
         matches.exceptionOrNull()?.let { parts += "Guía: " + explainError(it) }
@@ -557,9 +574,9 @@ class MainActivity : Activity() {
         val p = app.prefs
         val teams = Follow.parse(p.team)
         val leagues = Follow.parse(p.leagues)
-        val sportsSel = p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val sportsSel = p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.map { Follow.sportKey(it) }.toSet()
 
-        var ms = all.filter { sportsSel.isEmpty() || it.sport in sportsSel }
+        var ms = all.filter { sportsSel.isEmpty() || Follow.sportKey(it.sport) in sportsSel }
         if (p.onlyTeams && (teams.isNotEmpty() || leagues.isNotEmpty())) {
             ms = ms.filter { Follow.followsTeam(teams, it) || Follow.followsLeague(leagues, it) }
         }
