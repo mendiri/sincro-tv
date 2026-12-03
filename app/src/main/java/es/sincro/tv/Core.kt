@@ -354,7 +354,21 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     /** Clave del canal de la guía: "#2510" o "=nombre normalizado". */
     fun mapKey(siteName: String): String = mapKeyOf(siteName)
 
+    @Volatile private var mappedKeysCache: Set<String>? = null
+
+    private fun mappedKeys(): Set<String> = mappedKeysCache ?: db.mappedSiteKeys().also { mappedKeysCache = it }
+
+    fun invalidateMappedCache() { mappedKeysCache = null }
+
+    /** Comprobación O(1) en memoria: evita miles de consultas SQLite al mostrar la lista «Todo». */
+    fun hasMapping(siteName: String): Boolean {
+        val ks = mappedKeys()
+        if (siteName.startsWith("#")) return siteName in ks
+        return mapKey(siteName) in ks || Names.key(siteName) in ks
+    }
+
     fun mappings(siteName: String): List<Channel> {
+        if (!hasMapping(siteName)) return emptyList()
         if (siteName.startsWith("#")) return db.getMappings(siteName)
         return db.getMappings(mapKey(siteName)).ifEmpty { db.getMappings(Names.key(siteName)) }
     }
@@ -364,21 +378,26 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     fun setMappings(siteName: String, list: List<Channel>) {
         if (!siteName.startsWith("#")) db.removeMapping(Names.key(siteName))
         db.setMappings(mapKey(siteName), list)
+        mappedKeysCache = null
     }
 
     fun setMappingsBulk(all: Map<String, List<Channel>>) {
         if (all.isEmpty()) return
         db.setMappingsBulkRaw(all.mapKeys { mapKey(it.key) })
+        mappedKeysCache = null
     }
 
     fun setMapping(siteName: String, ch: Channel) =
         setMappings(siteName, listOf(ch) + mappings(siteName).filter { it.url != ch.url })
 
     fun rememberIfEmpty(siteName: String, ch: Channel) {
-        if (mappings(siteName).isEmpty()) setMappings(siteName, listOf(ch))
+        if (!hasMapping(siteName)) setMappings(siteName, listOf(ch))
     }
 
-    fun clearMappings() = db.clearMappings()
+    fun clearMappings() {
+        db.clearMappings()
+        mappedKeysCache = null
+    }
 
     fun mappingCount(): Int = db.mappingCount()
 
@@ -484,6 +503,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
             }
             db.clearMappings()
             db.setMappingsBulkRaw(bulk)
+            mappedKeysCache = null
             done += "${bulk.size} asignaciones de canales"
         }
         sp.edit().putBoolean("followDefaults1", true).apply()

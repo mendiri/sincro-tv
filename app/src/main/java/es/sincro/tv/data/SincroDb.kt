@@ -299,6 +299,15 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
             if (c.moveToFirst()) c.getInt(0) else 0
         }
 
+    /** Devuelve todas las claves con asignación en una única consulta SQLite rápida. */
+    fun mappedSiteKeys(): Set<String> {
+        val out = HashSet<String>(1024)
+        readableDatabase.rawQuery("SELECT DISTINCT site_key FROM mappings", null).use { c ->
+            while (c.moveToNext()) out += c.getString(0)
+        }
+        return out
+    }
+
     fun exportMappingsJson(): JSONObject {
         val root = JSONObject()
         readableDatabase.rawQuery("SELECT site_key, name, grp, url FROM mappings ORDER BY site_key, pos ASC", null).use { cur ->

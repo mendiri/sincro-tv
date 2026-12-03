@@ -83,8 +83,10 @@ class MainActivity : Activity() {
 
     private fun toggleFilter() {
         app.prefs.onlyTeams = !app.prefs.onlyTeams
+        selectedSport = null
         filterBtn.text = filterLabel()
         showMatches(lastAll)
+        list.scrollToPosition(0)
         lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
     }
 
@@ -603,7 +605,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun mappedCount(m: Match): Int = m.refs.count { app.prefs.mapping(it) != null }
+    private fun mappedCount(m: Match): Int = m.refs.count { app.prefs.hasMapping(it) }
 
     // ---------- Actualizaciones desde GitHub ----------
 
@@ -670,19 +672,39 @@ class MainActivity : Activity() {
     private class Cand(val site: String, val siteName: String, val ch: Channel, val score: Double)
 
     private fun candidatesFor(m: Match): List<Cand> {
-        val idx = app.playlist.index()
-        val countries = Stations.countryIndex(filesDir)
         val out = ArrayList<Cand>()
+        val unmapped = ArrayList<Pair<Int, String>>()
+
+        // 1. Ruta ultrarrápida: recoge primero los canales ya asignados SIN cargar el índice de 54.000 canales
         for ((i, name) in m.channels.withIndex()) {
             val ref = m.refs[i]
-            val country = countries[ref] ?: Countries.ofStationName(name)
             val mapped = app.prefs.mappings(ref)
-            if (mapped.isNotEmpty()) { mapped.forEach { out += Cand(ref, name, it, 10.0) }; continue }
+            if (mapped.isNotEmpty()) {
+                mapped.forEach { out += Cand(ref, name, it, 10.0) }
+            } else {
+                unmapped += i to name
+            }
+        }
+        // Si ya tenemos canales asignados listos, arrancamos al instante (hasta 30 variantes para no saturar el Intent)
+        if (out.isNotEmpty()) {
+            return out.distinctBy { it.ch.url }.take(30)
+        }
+
+        // 2. Sin asignaciones previas: busca en el índice automático (limitado a 12 emisoras para evitar bloqueos en eventos con 40+ canales)
+        if (unmapped.isEmpty()) return emptyList()
+        val idx = app.playlist.index()
+        val countries = Stations.countryIndex(filesDir)
+        for ((i, name) in unmapped.take(12)) {
+            val ref = m.refs[i]
+            val country = countries[ref] ?: Countries.ofStationName(name)
             val clear = AutoAssign.clearMatches(idx, name, country)
-            if (clear.isNotEmpty()) { clear.forEach { out += Cand(ref, name, it, 9.0) }; continue }
+            if (clear.isNotEmpty()) {
+                clear.take(6).forEach { out += Cand(ref, name, it, 9.0) }
+                continue
+            }
             idx.rank(name, 1, countryId = country).firstOrNull()?.let { (ch, sc) -> out += Cand(ref, name, ch, sc) }
         }
-        return out.distinctBy { it.ch.url }.sortedByDescending { if (it.score >= 10.0) 10.0 else it.score }
+        return out.distinctBy { it.ch.url }.sortedByDescending { it.score }.take(30)
     }
 
     private fun onMatch(m: Match, forceChoose: Boolean) {
@@ -692,10 +714,12 @@ class MainActivity : Activity() {
         val toast = Toast.makeText(this, "Buscando canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
         scope.launch {
             try {
-                if (app.playlist.isEmpty()) withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
+                if (app.playlist.isEmpty() && !m.refs.any { app.prefs.hasMapping(it) }) {
+                    withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
+                }
                 val cands = withContext(Dispatchers.Default) { candidatesFor(m) }
                 toast.cancel()
-                val good = cands.filter { it.score >= 0.6 }
+                val good = cands.filter { it.score >= 0.6 }.take(30)
                 if (good.isNotEmpty() && good[0].score >= 0.8) {
                     startActivity(
                         PlayerActivity.intent(
@@ -710,6 +734,9 @@ class MainActivity : Activity() {
                 } else {
                     chooseManually(m, false, cands.firstOrNull()?.let { it.site to it.siteName })
                 }
+            } catch (e: Throwable) {
+                toast.cancel()
+                Toast.makeText(this@MainActivity, "Error al abrir el evento: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
             } finally {
                 searching = false
             }
@@ -885,7 +912,7 @@ class MainActivity : Activity() {
                     }
                     val refs = m.refs
                     val chans = m.channels.withIndex().joinToString(", ") { (i, s) ->
-                        if (app.prefs.mapping(refs[i]) != null) "✓ $s" else s
+                        if (app.prefs.hasMapping(refs[i])) "✓ $s" else s
                     }
                     val shown = if (m.channels.size > 6) chans.split(", ").take(6).joinToString(", ") + " y ${m.channels.size - 6} más" else chans
                     val comp = if (m.isFootball) m.competition else "${m.sport} · ${m.competition}"

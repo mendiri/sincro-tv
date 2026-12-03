@@ -20,18 +20,28 @@ object Stations {
     private const val BASE = "https://sport-tv-guide.live"
     private fun file(dir: File) = File(dir, "canales_liveguide.json")
 
-    fun countryIndex(dir: File): Map<String, String?> = try {
-        val a = JSONObject(file(dir).readText()).getJSONArray("list")
-        val m = HashMap<String, String?>()
-        for (i in 0 until a.length()) {
-            val o = a.getJSONObject(i)
-            val st = Station(o.getString("n"), o.getString("c"), "", o.optString("i"))
-            val c = countryOf(st)
-            if (st.id.isNotBlank()) m[st.ref] = c
-            m[st.name] = if (m.containsKey(st.name) && m[st.name] != c) null else c
-        }
-        m
-    } catch (_: Exception) { emptyMap() }
+    @Volatile private var cachedCountryStamp: Long = -1L
+    @Volatile private var cachedCountryMap: Map<String, String?> = emptyMap()
+
+    fun countryIndex(dir: File): Map<String, String?> {
+        val f = file(dir)
+        val mod = if (f.exists()) f.lastModified() else -1L
+        if (mod > 0 && mod == cachedCountryStamp && cachedCountryMap.isNotEmpty()) return cachedCountryMap
+        return try {
+            val a = JSONObject(f.readText()).getJSONArray("list")
+            val m = HashMap<String, String?>(a.length() * 2)
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val st = Station(o.getString("n"), o.getString("c"), "", o.optString("i"))
+                val c = countryOf(st)
+                if (st.id.isNotBlank()) m[st.ref] = c
+                m[st.name] = if (m.containsKey(st.name) && m[st.name] != c) null else c
+            }
+            cachedCountryMap = m
+            cachedCountryStamp = mod
+            m
+        } catch (_: Exception) { emptyMap() }
+    }
 
     fun countryOf(st: Station): String? = Countries.ofStationName(st.name) ?: Countries.idOfName(st.country)
 
