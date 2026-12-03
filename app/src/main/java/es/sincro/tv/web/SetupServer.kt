@@ -16,6 +16,7 @@ import es.sincro.tv.data.Station
 import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
+import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.PlayerStateBus
 import fi.iki.elonen.NanoHTTPD
@@ -166,6 +167,68 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                         .put("ok", st.controlReachable && st.vpnRunning)
                         .put("summary", st.summary())
                         .put("error", st.error ?: ""),
+                )
+            }
+            "/api/vpn/gluetun/use" -> {
+                p.networkMode = NetworkMode.AUTO
+                val err = Net.prepare(app, forceCheck = true)
+                PlayerStateBus.controller?.reloadVideoForNewNetwork()
+                app.notifyConfigChanged()
+                json(JSONObject().put("ok", err == null).put("route", Net.activeRouteLabel(app)).put("error", err ?: ""))
+            }
+            "/api/vpn/proton/countries" -> {
+                val servers = ProtonCatalog.load(app.filesDir, q["refrescar"] == "1")
+                val countries = ProtonCatalog.countries(servers)
+                val cArr = JSONArray()
+                countries.forEach { c ->
+                    cArr.put(JSONObject().put("id", c.country).put("label", c.labelEs).put("count", c.count))
+                }
+                val rArr = JSONArray()
+                p.recentProtonServers().forEach { s -> rArr.put(s.toJson().put("full", s.fullLabel)) }
+                json(
+                    JSONObject()
+                        .put("hasKey", p.protonBaseConf() != null)
+                        .put("total", servers.size)
+                        .put("countries", cArr)
+                        .put("recents", rArr),
+                )
+            }
+            "/api/vpn/proton/servers" -> {
+                val country = q["country"].orEmpty()
+                val servers = ProtonCatalog.load(app.filesDir)
+                val list = ProtonCatalog.serversIn(servers, country)
+                val arr = JSONArray()
+                list.forEach { s -> arr.put(s.toJson().put("label", s.displayName)) }
+                json(JSONObject().put("servers", arr))
+            }
+            "/api/vpn/proton/connect" -> {
+                if (p.protonBaseConf() == null) {
+                    return json(JSONObject().put("ok", false).put("error", "Sube primero un fichero .conf de Proton en Ajustes para tener tu PrivateKey."))
+                }
+                val o = JSONObject(body)
+                val srvJson = o.optJSONObject("server")
+                val picked: Pair<ProtonCatalog.Server, Long> = if (srvJson != null) {
+                    val s = ProtonCatalog.Server.fromJson(srvJson)
+                        ?: return json(JSONObject().put("ok", false).put("error", "Servidor no válido"))
+                    s to -1L
+                } else {
+                    val country = o.optString("country")
+                    val all = ProtonCatalog.load(app.filesDir)
+                    ProtonCatalog.pickFastestInCountry(all, country)
+                        ?: return json(JSONObject().put("ok", false).put("error", "No hay servidores en $country"))
+                }
+                val (srv, ms) = picked
+                p.selectProtonServer(srv)
+                p.networkMode = NetworkMode.WIREGUARD
+                val err = Net.prepare(app, forceCheck = true)
+                if (err == null) PlayerStateBus.controller?.reloadVideoForNewNetwork()
+                app.notifyConfigChanged()
+                json(
+                    JSONObject()
+                        .put("ok", err == null)
+                        .put("label", srv.fullLabel)
+                        .put("ms", ms)
+                        .put("error", err ?: ""),
                 )
             }
             "/api/vpn/profiles" -> {

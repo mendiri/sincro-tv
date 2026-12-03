@@ -58,7 +58,25 @@
   </div>
 
   <div class="card">
-    <b>Estabilidad y red (anti-tirones)</b>
+    <b>🌍 Selector Proton VPN (todos los países)</b>
+    <div id="protonRecents" class="row"></div>
+    <div class="row">
+      <select id="protonCountry" style="flex:1" onchange="loadProtonServers()"><option value="">Cargando países…</option></select>
+      <button id="protonFastBtn" class="pri" onclick="connectProtonFastest()">⚡ Más rápido</button>
+    </div>
+    <div class="row">
+      <select id="protonServer" style="flex:1"><option value="">Elige servidor concreto (opcional)</option></select>
+      <button onclick="connectProtonExact()">Conectar</button>
+    </div>
+    <div class="row">
+      <button id="useGluetunBtn" onclick="useGluetun()">🌐 Usar Raspberry (Gluetun)</button>
+      <button id="rotBtn" onclick="rotateGluetun()">🔄 Rotar Gluetun</button>
+    </div>
+    <div id="protonMsg" class="hint"></div>
+  </div>
+
+  <div class="card">
+    <b>Estabilidad y vídeo (anti-tirones)</b>
     <div class="row" id="bufRow">
       <button data-buf="low" onclick="cmd('buffer',{value:'low'})">Buffer 5 s</button>
       <button data-buf="balanced" onclick="cmd('buffer',{value:'balanced'})">Buffer 12 s</button>
@@ -67,7 +85,6 @@
     <div class="row">
       <button id="afrBtn" onclick="cmd('toggleAfr')">Auto Frame Rate</button>
       <button id="statsBtn" onclick="cmd('toggleStats')">Stats en TV</button>
-      <button id="rotBtn" class="pri" onclick="rotateGluetun()">🔄 Rotar Gluetun</button>
     </div>
     <div id="vpnBtns" class="row"></div>
     <div id="netMsg" class="hint"></div>
@@ -180,6 +197,89 @@ function paint(s) {
   }
 }
 
+let protonServerMap = {};
+async function loadProtonCatalog() {
+  try {
+    const j = await (await fetch('/api/vpn/proton/countries')).json();
+    if (!j.hasKey) {
+      $('protonMsg').textContent = 'Sube un fichero .conf de Proton en Ajustes para habilitar los ' + (j.total || '') + ' servidores.';
+    }
+    const sel = $('protonCountry');
+    sel.innerHTML = (j.countries || []).map(c =>
+      '<option value="' + esc(c.id) + '">' + esc(c.label) + ' (' + c.count + ')</option>'
+    ).join('');
+    paintRecents(j.recents || []);
+    loadProtonServers();
+  } catch (e) {
+    $('protonMsg').textContent = 'No se pudo cargar el catálogo de Proton.';
+  }
+}
+
+function paintRecents(list) {
+  $('protonRecents').innerHTML = list.map((s, i) => {
+    const key = 'rec_' + i;
+    protonServerMap[key] = s;
+    return '<button onclick="connectProtonByKey(\'' + key + '\')">⚡ ' + esc(s.full || s.n) + '</button>';
+  }).join('');
+}
+
+async function loadProtonServers() {
+  const c = $('protonCountry').value;
+  if (!c) return;
+  const sel = $('protonServer');
+  sel.innerHTML = '<option value="">Cargando servidores…</option>';
+  try {
+    const j = await (await fetch('/api/vpn/proton/servers?country=' + encodeURIComponent(c))).json();
+    const list = j.servers || [];
+    sel.innerHTML = list.map((s, i) => {
+      const key = 'srv_' + i;
+      protonServerMap[key] = s;
+      return '<option value="' + key + '">' + esc(s.label || s.n) + (s.st ? ' ★' : '') + '</option>';
+    }).join('');
+  } catch (e) { sel.innerHTML = '<option value="">Error</option>'; }
+}
+
+async function connectProtonFastest() {
+  const c = $('protonCountry').value; if (!c) return;
+  $('protonFastBtn').disabled = true;
+  $('protonMsg').textContent = 'Midiendo latencia y conectando al servidor más rápido…';
+  try {
+    const j = await (await fetch('/api/vpn/proton/connect', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({country: c})
+    })).json();
+    $('protonMsg').textContent = j.ok ? ('Conectado a ' + j.label + (j.ms > 0 ? (' (' + j.ms + ' ms)') : '')) : ('Error: ' + j.error);
+    refresh(); loadProtonCatalog();
+  } catch (e) { $('protonMsg').textContent = 'Error de conexión.'; }
+  finally { $('protonFastBtn').disabled = false; }
+}
+
+async function connectProtonExact() {
+  const key = $('protonServer').value;
+  if (!key || !protonServerMap[key]) return;
+  connectProtonByKey(key);
+}
+
+async function connectProtonByKey(key) {
+  const s = protonServerMap[key]; if (!s) return;
+  $('protonMsg').textContent = 'Conectando a ' + (s.full || s.n) + '…';
+  try {
+    const j = await (await fetch('/api/vpn/proton/connect', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({server: s})
+    })).json();
+    $('protonMsg').textContent = j.ok ? ('Conectado a ' + j.label) : ('Error: ' + j.error);
+    refresh();
+  } catch (e) { $('protonMsg').textContent = 'Error al conectar.'; }
+}
+
+async function useGluetun() {
+  $('protonMsg').textContent = 'Cambiando a Raspberry (Gluetun)…';
+  try {
+    const j = await (await fetch('/api/vpn/gluetun/use', {method: 'POST', body: '{}'})).json();
+    $('protonMsg').textContent = j.ok ? ('Ruta activa: ' + j.route) : ('Aviso: ' + j.error);
+    refresh();
+  } catch (e) { $('protonMsg').textContent = 'Error de conexión.'; }
+}
+
 async function refresh() {
   try {
     const j = await (await fetch('/api/live/state')).json();
@@ -187,6 +287,7 @@ async function refresh() {
   } catch (e) {}
 }
 refresh();
+loadProtonCatalog();
 setInterval(refresh, 2000);
 </script>
 </body>

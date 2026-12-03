@@ -214,8 +214,43 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     /** Formato preferido recordado por el reproductor ("ts" o "m3u8"). */
     var preferredStreamExt: String get() = str("preferredStreamExt", ""); set(v) = put("preferredStreamExt", v)
 
-    /** Perfiles WireGuard múltiples. */
+    /** Perfiles WireGuard múltiples y selector Proton. */
     var activeVpnProfileId: String get() = str("activeVpnProfileId", ""); set(v) = put("activeVpnProfileId", v)
+    /** Etiqueta legible del servidor WireGuard activo (ej. "Francia · FR#184 · Marseille"). */
+    var activeProtonLabel: String get() = str("activeProtonLabel", ""); set(v) = put("activeProtonLabel", v)
+
+    /** Últimos servidores Proton elegidos desde el catálogo (hasta 6), para acceso rápido en 1 clic. */
+    fun recentProtonServers(): List<es.sincro.tv.net.ProtonCatalog.Server> {
+        val raw = str("recentProton", "[]")
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { es.sincro.tv.net.ProtonCatalog.Server.fromJson(arr.getJSONObject(it)) }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    fun recordRecentProtonServer(srv: es.sincro.tv.net.ProtonCatalog.Server) {
+        val cur = listOf(srv) + recentProtonServers().filterNot { it.name == srv.name && it.ip == srv.ip }
+        val arr = JSONArray()
+        cur.take(6).forEach { arr.put(it.toJson()) }
+        put("recentProton", arr.toString())
+    }
+
+    /** Devuelve una configuración WireGuard base (con PrivateKey) para generar túneles hacia cualquier servidor Proton. */
+    fun protonBaseConf(): String? {
+        val cand = listOf(wg) + vpnProfiles().map { it.conf }
+        return cand.firstOrNull { it.contains("PrivateKey", ignoreCase = true) }
+    }
+
+    /** Selecciona un servidor del catálogo de Proton reutilizando tu PrivateKey base. */
+    fun selectProtonServer(srv: es.sincro.tv.net.ProtonCatalog.Server) {
+        val base = protonBaseConf()
+            ?: throw IllegalStateException("Sube primero un fichero .conf de Proton en Ajustes para usar el selector de servidores.")
+        val generated = es.sincro.tv.net.ProtonCatalog.buildConfFor(base, srv)
+        wg = generated
+        activeVpnProfileId = "proton:${srv.name}"
+        activeProtonLabel = srv.fullLabel
+        recordRecentProtonServer(srv)
+    }
 
     var requirePinForSecrets: Boolean get() = sp.getBoolean("requirePinForSecrets", true); set(v) = sp.edit().putBoolean("requirePinForSecrets", v).apply()
 
@@ -301,6 +336,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
         val list = vpnProfiles()
         val found = list.firstOrNull { it.id == id } ?: return null
         activeVpnProfileId = found.id
+        activeProtonLabel = found.name
         wg = found.conf
         return found
     }

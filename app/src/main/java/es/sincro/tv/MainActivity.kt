@@ -31,6 +31,7 @@ import es.sincro.tv.data.Schedule
 import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
+import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.ui.QrCode
 import es.sincro.tv.ui.Ui
@@ -258,7 +259,10 @@ class MainActivity : Activity() {
     private fun updateNetButtonLabel() {
         netBtn.text = when {
             Net.viaRaspberry -> if (Net.lastExitCountry.isNotBlank()) "🌐 Gluetun · ${Net.lastExitCountry.substringBefore(" ·")}" else "🌐 Gluetun"
-            app.vpn.state == Tunnel.State.UP -> "🔒 ${app.prefs.activeVpnProfile()?.name ?: "VPN"}"
+            app.vpn.state == Tunnel.State.UP -> {
+                val lbl = app.prefs.activeProtonLabel.ifBlank { app.prefs.activeVpnProfile()?.name ?: "Proton" }
+                "🔒 ${lbl.take(22)}"
+            }
             app.prefs.networkMode == NetworkMode.DIRECT -> "🌐 Directo"
             else -> "🌐 Red / VPN"
         }
@@ -292,12 +296,23 @@ class MainActivity : Activity() {
         else msg
     }
 
-    // ---------- Selector de Red / Gluetun / VPN en TV ----------
+    // ---------- Selector de Red / Gluetun / Proton VPN en TV ----------
 
     private fun showNetworkDialog() {
         val p = app.prefs
         val profiles = p.vpnProfiles()
+        val recents = p.recentProtonServers()
         val items = mutableListOf<Pair<String, () -> Unit>>()
+
+        // Selector completo estilo app de Proton
+        items += "🌍 Selector de países Proton VPN (todos los servidores)" to { openProtonCountryPicker() }
+
+        // Recientes de Proton en 1 clic
+        for (srv in recents.take(4)) {
+            val active = !Net.viaRaspberry && app.vpn.state == Tunnel.State.UP && p.activeVpnProfileId == "proton:${srv.name}"
+            val mark = if (active) "🔒 " else "⚡ "
+            items += "${mark}Proton: ${srv.fullLabel}" to { connectProtonServer(srv) }
+        }
 
         if (p.proxy.isNotBlank()) {
             items += "🔄 Rotar servidor VPN en Raspberry (Gluetun)" to {
@@ -329,11 +344,11 @@ class MainActivity : Activity() {
             }
         }
 
-        // Perfiles WireGuard en Fire TV
+        // Perfiles .conf manuales guardados
         for (prof in profiles) {
-            val active = p.activeVpnProfileId == prof.id && app.vpn.state == Tunnel.State.UP
+            val active = !Net.viaRaspberry && p.activeVpnProfileId == prof.id && app.vpn.state == Tunnel.State.UP
             val mark = if (active) "🔒 " else "   "
-            items += "${mark}Perfil Fire TV: ${prof.name}" to {
+            items += "${mark}Perfil .conf: ${prof.name}" to {
                 p.selectVpnProfile(prof.id)
                 p.networkMode = NetworkMode.WIREGUARD
                 val consent = VpnService.prepare(this)
@@ -348,26 +363,95 @@ class MainActivity : Activity() {
             }
         }
 
-        if (profiles.size >= 2) {
-            items += "⚡ Medir latencia de todos los perfiles Proton" to {
-                runNetworkAction("Midiendo latencia de ${profiles.size} perfiles…") {
-                    val results = profiles.map { prof -> prof to VpnController.measureLatencyMs(prof.conf) }
-                        .sortedBy { if (it.second < 0) Long.MAX_VALUE else it.second }
-                    results.joinToString("\n") { (pr, ms) ->
-                        "${pr.name}: " + if (ms < 0) "sin respuesta" else "$ms ms"
-                    }
-                }
-            }
-        }
-
         // Perfil de buffer rápido
         items += "🎞 Buffer actual: ${p.bufferProfile.label} (cambiar)" to { showBufferDialog() }
 
         AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Red, Gluetun y VPN")
+            .setTitle("Red, Gluetun y Proton VPN")
             .setItems(items.map { it.first }.toTypedArray()) { _, idx -> items[idx].second() }
             .setNegativeButton("Cerrar", null)
             .show()
+    }
+
+    private fun openProtonCountryPicker(forceRefresh: Boolean = false) {
+        if (app.prefs.protonBaseConf() == null) {
+            AlertDialog.Builder(this, Ui.DIALOG)
+                .setTitle("Falta tu clave de Proton")
+                .setMessage("Para usar el selector de todos los servidores de Proton, sube primero un fichero .conf cualquiera de Proton desde la web de Ajustes (${settingsUrl()}).\n\nSincro TV reutilizará tu PrivateKey para conectar a cualquier país.")
+                .setPositiveButton("Vale", null)
+                .show()
+            return
+        }
+        val dlg = AlertDialog.Builder(this, Ui.DIALOG).setMessage("Cargando catálogo de servidores Proton…").setCancelable(false).show()
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { ProtonCatalog.load(filesDir, forceRefresh) } }
+            dlg.dismiss()
+            res.onFailure { e ->
+                AlertDialog.Builder(this@MainActivity, Ui.DIALOG).setTitle("Catálogo Proton")
+                    .setMessage("No se pudo cargar la lista: ${e.message}")
+                    .setPositiveButton("Vale", null).show()
+            }.onSuccess { servers ->
+                val countries = ProtonCatalog.countries(servers)
+                val labels = arrayOf("🔄 Actualizar catálogo de servidores (${servers.size})") +
+                    countries.map { "${it.labelEs}  (${it.count} servidores)" }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity, Ui.DIALOG)
+                    .setTitle("Proton VPN · Elige país (${countries.size})")
+                    .setItems(labels) { _, i ->
+                        if (i == 0) openProtonCountryPicker(forceRefresh = true)
+                        else openProtonServerPicker(servers, countries[i - 1])
+                    }
+                    .setNegativeButton("Cerrar", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun openProtonServerPicker(all: List<ProtonCatalog.Server>, country: ProtonCatalog.CountrySummary) {
+        val list = ProtonCatalog.serversIn(all, country.country)
+        val labels = arrayOf("⚡ Conectar al más rápido de ${country.labelEs} (test automático)") +
+            list.take(60).map { s -> "${s.displayName}" + if (s.stream) "  ★" else "" }.toTypedArray()
+        AlertDialog.Builder(this, Ui.DIALOG)
+            .setTitle("${country.labelEs} (${list.size} servidores)")
+            .setItems(labels) { _, idx ->
+                if (idx == 0) connectFastestProtonInCountry(all, country)
+                else connectProtonServer(list[idx - 1])
+            }
+            .setNegativeButton("Atrás") { _, _ -> openProtonCountryPicker() }
+            .show()
+    }
+
+    private fun connectFastestProtonInCountry(all: List<ProtonCatalog.Server>, country: ProtonCatalog.CountrySummary) {
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            startActivityForResult(consent, REQ_VPN)
+            return
+        }
+        runNetworkAction("Midiendo latencia en ${country.labelEs} y conectando…") {
+            val picked = ProtonCatalog.pickFastestInCountry(all, country.country)
+                ?: return@runNetworkAction "No hay servidores disponibles en ${country.labelEs}."
+            val (srv, ms) = picked
+            app.prefs.selectProtonServer(srv)
+            app.prefs.networkMode = NetworkMode.WIREGUARD
+            val err = Net.prepare(app, forceCheck = true)
+            if (err != null) "Error conectando a ${srv.fullLabel}: $err"
+            else "Conectado a ${srv.fullLabel}" + (if (ms > 0) " ($ms ms)" else "")
+        }
+    }
+
+    private fun connectProtonServer(srv: ProtonCatalog.Server) {
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            app.prefs.selectProtonServer(srv)
+            app.prefs.networkMode = NetworkMode.WIREGUARD
+            startActivityForResult(consent, REQ_VPN)
+            return
+        }
+        runNetworkAction("Conectando a ${srv.fullLabel}…") {
+            app.prefs.selectProtonServer(srv)
+            app.prefs.networkMode = NetworkMode.WIREGUARD
+            val err = Net.prepare(app, forceCheck = true)
+            if (err != null) "Error VPN: $err" else "Conectado a ${srv.fullLabel}"
+        }
     }
 
     private fun showBufferDialog() {

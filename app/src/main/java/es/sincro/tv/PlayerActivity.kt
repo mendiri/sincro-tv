@@ -1,6 +1,7 @@
 package es.sincro.tv
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
@@ -34,6 +35,7 @@ import androidx.media3.ui.PlayerView
 import es.sincro.tv.data.Channel
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
+import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.player.DelayAudioProcessor
 import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.player.VideoConfig
@@ -531,7 +533,24 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
 
         section("Red y VPN")
+        item("🌍 Elegir país Proton VPN…") {
+            drawerScroll.visibility = View.GONE
+            openProtonPickerLive()
+        }
+        for (srv in prefs.recentProtonServers().take(4)) {
+            val active = !Net.viaRaspberry && prefs.activeVpnProfileId == "proton:${srv.name}"
+            item((if (active) "🔒 " else "⚡ ") + srv.fullLabel) {
+                drawerScroll.visibility = View.GONE
+                connectProtonServerLive(srv)
+            }
+        }
         if (prefs.proxy.isNotBlank()) {
+            if (!Net.viaRaspberry) {
+                item("🌐 Volver a Raspberry (Gluetun)") {
+                    drawerScroll.visibility = View.GONE
+                    switchToGluetunLive()
+                }
+            }
             item("🔄 Rotar túnel Gluetun (Raspberry)") {
                 drawerScroll.visibility = View.GONE
                 rotateGluetunLive()
@@ -541,12 +560,86 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         for (pr in profiles) {
             val active = !Net.viaRaspberry && prefs.activeVpnProfileId == pr.id
             val mark = if (active) "🔒 " else "   "
-            item("${mark}VPN Fire TV: ${pr.name}") {
+            item("${mark}Perfil .conf: ${pr.name}") {
                 drawerScroll.visibility = View.GONE
                 switchWireGuardLive(pr)
             }
         }
         item("✕ Cerrar menú") { toggleDrawer() }
+    }
+
+    private fun switchToGluetunLive() {
+        showOverlay("Cambiando a Raspberry (Gluetun)…", long = true)
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                prefs.networkMode = NetworkMode.AUTO
+                Net.prepare(app, forceCheck = true)
+            }
+            if (released) return@launch
+            showOverlay(err ?: "Conectado por ${Net.activeRouteLabel(app)}", long = true)
+            reloadVideoForNewNetwork()
+        }
+    }
+
+    private fun openProtonPickerLive() {
+        if (prefs.protonBaseConf() == null) {
+            showOverlay("Sube un fichero .conf de Proton en Ajustes para usar el selector de países", long = true)
+            return
+        }
+        showOverlay("Cargando países de Proton VPN…", long = true)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { ProtonCatalog.load(filesDir) } }
+            if (released) return@launch
+            res.onFailure { showOverlay("Error catálogo Proton: ${it.message}", long = true) }
+                .onSuccess { servers ->
+                    val countries = ProtonCatalog.countries(servers)
+                    val labels = countries.map { "${it.labelEs} (${it.count})" }.toTypedArray()
+                    AlertDialog.Builder(this@PlayerActivity, Ui.DIALOG)
+                        .setTitle("Proton VPN · Elige país")
+                        .setItems(labels) { _, i ->
+                            val c = countries[i]
+                            connectFastestInCountryLive(servers, c)
+                        }
+                        .setNegativeButton("Cancelar", null)
+                        .show()
+                }
+        }
+    }
+
+    private fun connectFastestInCountryLive(all: List<ProtonCatalog.Server>, country: ProtonCatalog.CountrySummary) {
+        showOverlay("Buscando servidor más rápido en ${country.labelEs}…", long = true)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val picked = ProtonCatalog.pickFastestInCountry(all, country.country) ?: return@withContext "Sin servidores en ${country.labelEs}" to false
+                val (srv, ms) = picked
+                prefs.selectProtonServer(srv)
+                prefs.networkMode = NetworkMode.WIREGUARD
+                val err = Net.prepare(app, forceCheck = true)
+                if (err != null) "Error VPN: $err" to false
+                else ("Conectado a ${srv.fullLabel}" + if (ms > 0) " ($ms ms)" else "") to true
+            }
+            if (released) return@launch
+            showOverlay(res.first, long = true)
+            if (res.second) reloadVideoForNewNetwork()
+        }
+    }
+
+    private fun connectProtonServerLive(srv: ProtonCatalog.Server) {
+        showOverlay("Conectando a ${srv.fullLabel}…", long = true)
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                prefs.selectProtonServer(srv)
+                prefs.networkMode = NetworkMode.WIREGUARD
+                Net.prepare(app, forceCheck = true)
+            }
+            if (released) return@launch
+            if (err == null) {
+                showOverlay("Conectado a ${srv.fullLabel}", long = true)
+                reloadVideoForNewNetwork()
+            } else {
+                showOverlay("Error VPN: $err", long = true)
+            }
+        }
     }
 
     private fun rotateGluetunLive() {

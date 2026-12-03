@@ -2,6 +2,7 @@ package es.sincro.tv
 
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
+import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.VideoConfig
 import es.sincro.tv.ui.QrCode
@@ -69,5 +70,37 @@ class NetAndVpnTest {
         assertTrue(m[0, 6])
         assertTrue(m[3, 3])
         assertFalse(m[1, 1])
+    }
+
+    @Test
+    fun catalogoProtonParseaYGeneraWireGuardValido() {
+        val sample = """
+            {"version":4,"servers":[
+              {"vpn":"openvpn","country":"France","city":"Paris","server_name":"FR#1","ips":["1.1.1.1"]},
+              {"vpn":"wireguard","country":"France","city":"Marseille","server_name":"FR#184","wgpubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=","stream":true,"ips":["149.102.245.129","2a02::10"]},
+              {"vpn":"wireguard","country":"Afghanistan","city":"Kabul","server_name":"AF#1","wgpubkey":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA=","stream":false,"ips":["79.135.105.1"]}
+            ]}
+        """.trimIndent()
+        val list = ProtonCatalog.parseRawGluetunJson(sample)
+        assertEquals(2, list.size)
+        val countries = ProtonCatalog.countries(list)
+        // Francia debe ir por delante de Afganistán por prioridad europea
+        assertEquals("France", countries.first().country)
+        assertEquals("Francia", countries.first().labelEs)
+
+        val baseConf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.2.0.2/32
+            DNS = 10.2.0.1
+            [Peer]
+            PublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 1.2.3.4:51820
+        """.trimIndent()
+        val gen = ProtonCatalog.buildConfFor(baseConf, list.first())
+        val parsed = VpnController.buildConfig(gen)
+        assertEquals("149.102.245.129:51820", parsed.peers.single().endpoint.get().toString())
+        assertTrue(VpnController.keyReport(gen).last().contains("se lee bien"))
     }
 }

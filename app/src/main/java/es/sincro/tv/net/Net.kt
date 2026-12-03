@@ -173,7 +173,7 @@ object Net {
                 "Gluetun (${p.proxy}$exit)"
             }
             app.vpn.state == Tunnel.State.UP -> {
-                val name = p.activeVpnProfile()?.name ?: "WireGuard"
+                val name = p.activeProtonLabel.ifBlank { p.activeVpnProfile()?.name ?: "Proton WireGuard" }
                 "VPN $name"
             }
             p.networkMode == NetworkMode.DIRECT -> "Red directa"
