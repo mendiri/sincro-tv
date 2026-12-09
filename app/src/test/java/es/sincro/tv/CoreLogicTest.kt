@@ -123,4 +123,64 @@ class CoreLogicTest {
         assertTrue(Follow.followsLeague(leagues, rm))
         assertFalse(Names.normalize("M+ LALIGA (M54)").contains("m54"))
     }
+
+    @Test
+    fun liveGuideCookiesFijanZonaHorariaLocal() {
+        val madrid = LiveGuide.buildPinnedCookies(listOf("16", "2"), TimeZone.getTimeZone("Europe/Madrid"))
+        assertEquals("1", madrid["user_time_zone_id"])
+        assertEquals("Europe%2FMadrid", madrid["user_time_zone"])
+        assertEquals("0", madrid["time_format_12"])
+        assertEquals("16%2C2", madrid["mycountries"])
+
+        val canary = LiveGuide.buildPinnedCookies(listOf("16"), TimeZone.getTimeZone("Atlantic/Canary"))
+        assertEquals("1", canary["user_time_zone_id"])
+        assertEquals("Atlantic%2FCanary", canary["user_time_zone"])
+    }
+
+    @Test
+    fun parseaPortadaNuevaStgMatch() {
+        val html = """
+            <section class="stg-schedule-group" data-day="2026-12-09">
+              <div class="stg-match" data-league="UEFA Champions League">
+                <div class="stg-match-time"><time datetime="2026-12-09T21:00:00+01:00">21:00</time></div>
+                <div class="stg-match-sport">Football</div>
+                <div class="stg-match-competition">UEFA Champions League</div>
+                <a class="stg-match-event-link" href="/es/partido/1">Real Madrid - Arsenal</a>
+                <div class="stg-match-stations">
+                  <span class="stg-station" title="M+ Liga de Campeones · España">
+                    <img src="/images/tvm-station-4152.png" alt="M+ Liga de Campeones">
+                  </span>
+                  <span class="stg-station" title="TNT Sports 1 · Reino Unido">
+                    <picture>
+                      <source srcset="/images/tvm-station-7781.png">
+                      <img src="/images/fallback.png" alt="TNT Sports 1">
+                    </picture>
+                  </span>
+                </div>
+              </div>
+            </section>
+        """.trimIndent()
+        val list = LiveGuide.parse(html, "09/12/2026")
+        assertEquals(1, list.size)
+        val m = list.first()
+        assertEquals("09/12/2026", m.date)
+        assertEquals("21:00", m.time)
+        assertEquals("Fútbol", m.sport)
+        assertEquals("UEFA Champions League", m.competition)
+        assertEquals("Real Madrid", m.home)
+        assertEquals("Arsenal", m.away)
+        assertEquals(listOf("M+ Liga de Campeones", "TNT Sports 1"), m.channels)
+        assertEquals(listOf("4152", "7781"), m.channelIds)
+    }
+
+    @Test
+    fun scheduleConvierteHoraDeMadridAZonaLocal() {
+        val list = listOf(Match("09/12/2026", "21:00", "LaLiga", "Betis", "Sevilla", listOf("DAZN")))
+        val canary = Schedule.convertFromMadrid(list, TimeZone.getTimeZone("Atlantic/Canary"))
+        assertEquals("09/12/2026", canary.first().date)
+        assertEquals("20:00", canary.first().time)
+
+        val same = Schedule.convertFromMadrid(list, TimeZone.getTimeZone("Europe/Madrid"))
+        assertEquals("21:00", same.first().time)
+    }
 }

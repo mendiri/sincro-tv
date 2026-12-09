@@ -566,7 +566,15 @@ object Clock {
 
     fun now(): Long = System.currentTimeMillis() + offsetMs
 
-    /** Ahora mismo en hora de España. */
+    /** Zona horaria local del dispositivo (o Europe/Madrid si no está definida). */
+    fun localZone(): java.util.TimeZone =
+        java.util.TimeZone.getDefault() ?: java.util.TimeZone.getTimeZone("Europe/Madrid")
+
+    /** Ahora mismo en la zona horaria local del dispositivo. */
+    fun local(): java.util.Calendar =
+        java.util.Calendar.getInstance(localZone()).apply { timeInMillis = now() }
+
+    /** Ahora mismo en hora de España (Europe/Madrid). */
     fun madrid(): java.util.Calendar =
         java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Europe/Madrid")).apply { timeInMillis = now() }
 

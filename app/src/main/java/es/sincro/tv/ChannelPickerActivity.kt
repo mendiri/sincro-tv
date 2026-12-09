@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import es.sincro.tv.data.Channel
@@ -32,8 +33,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Selector de canales IPTV v2.0 respaldado por SQLite + FTS4:
- * búsquedas instantáneas y navegación por categorías sin cargar decenas de miles de canales en RAM.
+ * Selector de canales IPTV v3.0 respaldado por SQLite WAL + DiffUtil:
+ * búsquedas instantáneas y navegación por categorías sin perder el foco del mando.
  */
 class ChannelPickerActivity : Activity() {
     private val app get() = App.instance
@@ -72,7 +73,7 @@ class ChannelPickerActivity : Activity() {
         root.addView(info)
 
         val search = EditText(this).apply {
-            hint = "Buscar canal (búsqueda rápida FTS, ej. dazn laliga)"
+            hint = "Buscar canal (ej. dazn laliga, movistar)"
             setTextColor(Ui.FG)
             setHintTextColor(Ui.MUTED)
             setSingleLine()
@@ -191,7 +192,32 @@ class ChannelPickerActivity : Activity() {
 
     private inner class RowAdapter : RecyclerView.Adapter<RowAdapter.VH>() {
         private var items = listOf<Row>()
-        fun submit(l: List<Row>) { items = l; notifyDataSetChanged() }
+        fun submit(newList: List<Row>) {
+            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = items.size
+                override fun getNewListSize() = newList.size
+                override fun areItemsTheSame(o: Int, n: Int): Boolean {
+                    val a = items[o]; val b = newList[n]
+                    return when {
+                        a is Row.Group && b is Row.Group -> a.name == b.name
+                        a is Row.Chan && b is Row.Chan -> a.ch.url == b.ch.url
+                        a is Row.Action && b is Row.Action -> a.label == b.label
+                        else -> false
+                    }
+                }
+                override fun areContentsTheSame(o: Int, n: Int): Boolean {
+                    val a = items[o]; val b = newList[n]
+                    return when {
+                        a is Row.Group && b is Row.Group -> a == b
+                        a is Row.Chan && b is Row.Chan -> a == b
+                        a is Row.Action && b is Row.Action -> a.label == b.label
+                        else -> false
+                    }
+                }
+            })
+            items = newList
+            diff.dispatchUpdatesTo(this)
+        }
 
         inner class VH(val box: LinearLayout, val name: TextView, val badgeView: TextView, val sub: TextView) : RecyclerView.ViewHolder(box)
 

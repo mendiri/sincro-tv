@@ -49,30 +49,36 @@
       </select>
       <label for="proxy">Proxy HTTP de Gluetun (puerto 8888)</label>
       <input id="proxy" inputmode="url" placeholder="192.168.0.12:8888">
-      <label for="gluetunControl">Control Server de Gluetun (opcional, por defecto mismo host:8000)</label>
-      <input id="gluetunControl" inputmode="url" placeholder="192.168.0.12:8000">
-      <label for="gluetunApiKey">Clave API de Gluetun (opcional, si usas X-API-Key)</label>
-      <input id="gluetunApiKey" placeholder="Vacío si no usa autenticación" autocomplete="off">
+      <label for="gluetunControl">Control Server de Gluetun (ej. 192.168.0.12:8001 si el 8000 está ocupado)</label>
+      <input id="gluetunControl" inputmode="url" placeholder="192.168.0.12:8001">
+      <label for="gluetunApiKey">Clave API de Gluetun <span id="apiKeyStatus" class="ok"></span></label>
+      <input id="gluetunApiKey" placeholder="Vacío si no usa autenticación (o para conservar la guardada)" autocomplete="off">
+      <label id="clearKeyWrap" class="chk" style="display:none"><input type="checkbox" id="clearGluetunApiKey"> Borrar clave API guardada al guardar cambios</label>
       <div class="row">
-        <button type="button" onclick="testGluetun()">🔍 Probar Gluetun</button>
-        <button type="button" class="pri" onclick="restartGluetun()">🔄 Rotar servidor VPN</button>
+        <button type="button" id="btnTestGluetun">🔍 Probar Gluetun</button>
+        <button type="button" class="pri" id="btnRestartGluetun">🔄 Rotar servidor VPN</button>
+      </div>
+      <label for="gluetunCountry">Cambiar país directamente en Gluetun (Raspberry Pi)</label>
+      <div class="row">
+        <select id="gluetunCountry" style="flex:1"></select>
+        <button type="button" class="pri" id="btnSwitchGluetunCountry">🌍 Cambiar país</button>
       </div>
       <div id="gluetunMsg" class="hint"></div>
     </div>
 
     <div class="card">
-      <b>Perfiles WireGuard en el Fire TV (Proton VPN)</b>
-      <p class="hint">Puedes subir varios ficheros <code>.conf</code> (España, Francia, Países Bajos, Suiza…) y elegir el más rápido desde la tele o el móvil.</p>
+      <b>Perfiles WireGuard en el Fire TV (Proton VPN · viajes)</b>
+      <p class="hint">Se aplica automáticamente <code>MTU = 1280</code> para evitar congelamientos. En casa es más rápido usar <b>Raspberry (Gluetun)</b>.</p>
       <div id="vpnList" style="display:grid;gap:6px"></div>
       <div class="row">
-        <button type="button" onclick="pingProfiles()">⚡ Medir latencia</button>
+        <button type="button" id="btnPingProfiles">⚡ Medir latencia</button>
       </div>
       <div id="pingMsg" class="hint"></div>
       <label for="wgName">Añadir nuevo perfil .conf</label>
       <input id="wgName" placeholder="Nombre (ej. Proton Francia, opcional)">
       <input id="wgfile" type="file" accept=".conf,text/plain,application/octet-stream">
       <textarea id="wg" placeholder="[Interface]&#10;PrivateKey = …&#10;&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = …:51820"></textarea>
-      <button type="button" class="pri" onclick="addProfile()">Añadir perfil VPN</button>
+      <button type="button" class="pri" id="btnAddProfile">Añadir perfil VPN</button>
       <div id="vpnAddMsg" class="hint"></div>
     </div>
 
@@ -93,7 +99,7 @@
         <option value="tv">Solo tele</option>
       </select>
       <label for="ambientVolume">Volumen del ambiente estadio (%): <span id="ambVal">18</span>%</label>
-      <input id="ambientVolume" type="range" min="5" max="50" value="18" oninput="$('ambVal').textContent=this.value">
+      <input id="ambientVolume" type="range" min="5" max="50" value="18">
       <label class="chk"><input type="checkbox" id="autoAdjust"> Reajustar la radio automáticamente si la imagen se congela o reconecta</label>
     </div>
 
@@ -117,8 +123,8 @@
       <div id="sportsGrid" class="grid"></div>
       <label>Países de Live Guide</label>
       <div class="row">
-        <button type="button" onclick="toggleCountries(true)">Marcar todos</button>
-        <button type="button" onclick="toggleCountries(false)">Quitar todos</button>
+        <button type="button" id="btnCountriesAll">Marcar todos</button>
+        <button type="button" id="btnCountriesNone">Quitar todos</button>
       </div>
       <div id="countriesGrid" class="grid"></div>
       <label for="guide">Fuente de programación</label>
@@ -134,22 +140,23 @@
   </form>
 
   <div class="card">
-    <b>Copia de seguridad (compatible con v1.26 y v2.0)</b>
+    <b>Copia de seguridad (compatible con v1, v2 y v3)</b>
     <label class="chk"><input type="checkbox" id="expSecrets"> Incluir lista IPTV y claves VPN (pide PIN mostrado en la tele)</label>
     <input id="expPin" inputmode="numeric" maxlength="4" placeholder="PIN de 4 dígitos (ver «Ajustes · QR» en la tele)" style="display:none">
-    <button type="button" onclick="exportBackup()">Exportar configuración (.json)</button>
+    <button type="button" id="btnExport">Exportar configuración (.json)</button>
     <label for="impFile">Importar copia (.json)</label>
     <input type="file" id="impFile" accept=".json,application/json">
-    <button type="button" onclick="importBackup()">Importar configuración</button>
+    <button type="button" id="btnImport">Importar configuración</button>
     <div id="impMsg" class="hint"></div>
   </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let cfg = null;
 
+$('ambientVolume').addEventListener('input', e => { $('ambVal').textContent = e.target.value; });
 $('expSecrets').addEventListener('change', e => {
   $('expPin').style.display = e.target.checked ? '' : 'none';
 });
@@ -158,6 +165,31 @@ $('wgfile').addEventListener('change', async e => {
   $('wg').value = await f.text();
   if (!$('wgName').value.trim()) $('wgName').value = f.name.replace(/\.conf$/i, '');
 });
+$('btnCountriesAll').addEventListener('click', () => toggleCountries(true));
+$('btnCountriesNone').addEventListener('click', () => toggleCountries(false));
+$('btnTestGluetun').addEventListener('click', testGluetun);
+$('btnRestartGluetun').addEventListener('click', restartGluetun);
+$('btnSwitchGluetunCountry').addEventListener('click', switchGluetunCountry);
+$('btnPingProfiles').addEventListener('click', pingProfiles);
+$('btnAddProfile').addEventListener('click', addProfile);
+$('btnExport').addEventListener('click', exportBackup);
+$('btnImport').addEventListener('click', importBackup);
+
+// Delegación segura de eventos (evita comillas rotas en atributos onclick)
+$('presetBtns').addEventListener('click', e => {
+  const b = e.target.closest('button[data-url]');
+  if (!b) return;
+  $('radioName').value = b.dataset.name || '';
+  $('radioUrl').value = b.dataset.url || '';
+});
+
+$('vpnList').addEventListener('click', e => {
+  const b = e.target.closest('button[data-action]');
+  if (!b) return;
+  const id = b.dataset.id;
+  if (b.dataset.action === 'select') selectProfile(id);
+  else if (b.dataset.action === 'delete') delProfile(id);
+});
 
 function toggleCountries(on) {
   document.querySelectorAll('input[name=country]').forEach(c => c.checked = on);
@@ -165,12 +197,23 @@ function toggleCountries(on) {
 
 async function load() {
   cfg = await (await fetch('/api/config')).json();
-  $('verTitle').textContent = 'Sincro TV v' + (cfg.version || '2.0');
+  $('verTitle').textContent = 'Sincro TV v' + (cfg.version || '3.0');
   $('summary').textContent = (cfg.routeLabel || '') + ' · ' + (cfg.channelCount || 0) + ' canales · ' + (cfg.mappingCount || 0) + ' emparejados';
   $('m3uOk').textContent = cfg.hasM3u ? '· guardada' : '';
   $('networkMode').value = cfg.networkMode || 'auto';
   $('proxy').value = cfg.proxy || '';
   $('gluetunControl').value = cfg.gluetunControl || '';
+  $('apiKeyStatus').textContent = cfg.hasGluetunApiKey ? '· guardada' : '';
+  $('clearKeyWrap').style.display = cfg.hasGluetunApiKey ? '' : 'none';
+  $('clearGluetunApiKey').checked = false;
+
+  const gList = cfg.gluetunCountries || [];
+  if (gList.length && !$('gluetunCountry').options.length) {
+    $('gluetunCountry').innerHTML = gList.map(c =>
+      '<option value="' + esc(c.id) + '">' + esc(c.label) + '</option>'
+    ).join('');
+  }
+
   $('bufferProfile').value = cfg.bufferProfile || 'balanced';
   $('autoFrameRate').checked = !!cfg.autoFrameRate;
   $('showStats').checked = !!cfg.showStats;
@@ -186,7 +229,7 @@ async function load() {
   $('guide').value = cfg.guide || 'liveguide';
 
   $('presetBtns').innerHTML = (cfg.radioPresets || []).map(p =>
-    '<button type="button" onclick="$(\'radioName\').value=' + JSON.stringify(p.name) + ';$(\'radioUrl\').value=' + JSON.stringify(p.url) + '">' + esc(p.name) + '</button>'
+    '<button type="button" data-name="' + esc(p.name) + '" data-url="' + esc(p.url) + '">' + esc(p.name) + '</button>'
   ).join('');
 
   const spSel = new Set(cfg.sportsSelected || []);
@@ -209,8 +252,8 @@ function paintProfiles(list) {
   }
   $('vpnList').innerHTML = list.map(p =>
     '<div class="item"><div class="t"><b>' + (p.active ? '🔒 ' : '') + esc(p.name) + '</b><small>' + esc(p.endpoint || '') + '</small></div>' +
-    (p.active ? '<span class="pill ok">Activo</span>' : '<button type="button" class="pri" onclick="selectProfile(' + JSON.stringify(p.id) + ')">Usar</button>') +
-    '<button type="button" onclick="delProfile(' + JSON.stringify(p.id) + ')">✕</button></div>'
+    (p.active ? '<span class="pill ok">Activo</span>' : '<button type="button" class="pri" data-action="select" data-id="' + esc(p.id) + '">Usar</button>') +
+    '<button type="button" data-action="delete" data-id="' + esc(p.id) + '" aria-label="Eliminar perfil">✕</button></div>'
   ).join('');
 }
 
@@ -238,9 +281,11 @@ async function selectProfile(id) {
 
 async function delProfile(id) {
   if (!confirm('¿Eliminar este perfil WireGuard?')) return;
+  $('pingMsg').textContent = 'Eliminando perfil…';
   await fetch('/api/vpn/profiles/delete', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
   });
+  $('pingMsg').textContent = 'Perfil eliminado.';
   load();
 }
 
@@ -257,9 +302,33 @@ async function testGluetun() {
 }
 
 async function restartGluetun() {
+  $('btnRestartGluetun').disabled = true;
   $('gluetunMsg').textContent = 'Reiniciando túnel VPN en Gluetun…';
-  const j = await (await fetch('/api/vpn/gluetun/restart', {method: 'POST', body: '{}'})).json();
-  $('gluetunMsg').textContent = j.ok ? ('Reconectado: ' + j.summary) : (j.error || 'Error');
+  try {
+    const j = await (await fetch('/api/vpn/gluetun/restart', {method: 'POST', body: '{}'})).json();
+    $('gluetunMsg').textContent = j.ok ? ('Reconectado: ' + j.summary) : (j.error || 'Error');
+    load();
+  } finally {
+    $('btnRestartGluetun').disabled = false;
+  }
+}
+
+async function switchGluetunCountry() {
+  const country = $('gluetunCountry').value;
+  if (!country) return;
+  $('btnSwitchGluetunCountry').disabled = true;
+  $('gluetunMsg').textContent = 'Cambiando país en Gluetun a ' + country + ' (~8 s)…';
+  try {
+    const j = await (await fetch('/api/vpn/gluetun/country', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({country})
+    })).json();
+    $('gluetunMsg').textContent = j.ok ? ('Gluetun conectado: ' + j.summary) : (j.error || 'Error');
+    load();
+  } catch (e) {
+    $('gluetunMsg').textContent = 'Error cambiando de país en Gluetun.';
+  } finally {
+    $('btnSwitchGluetunCountry').disabled = false;
+  }
 }
 
 function exportBackup() {
@@ -290,6 +359,7 @@ $('f').addEventListener('submit', async e => {
     proxy: $('proxy').value,
     gluetunControl: $('gluetunControl').value,
     gluetunApiKey: $('gluetunApiKey').value,
+    clearGluetunApiKey: $('clearGluetunApiKey').checked,
     bufferProfile: $('bufferProfile').value,
     autoFrameRate: $('autoFrameRate').checked,
     showStats: $('showStats').checked,
@@ -314,6 +384,7 @@ $('f').addEventListener('submit', async e => {
     $('msg').textContent = j.message || j.error || 'Guardado.';
     ['m3u','xsrv','xusr','xpwd','gluetunApiKey'].forEach(id => $(id).value = '');
     $('clearMaps').checked = false;
+    $('clearGluetunApiKey').checked = false;
     load();
   } catch (err) {
     $('msg').textContent = 'No se ha podido guardar: ¿sigue abierta Sincro TV en la tele?';

@@ -159,9 +159,12 @@ object ProtonCatalog {
         servers.filter { it.country.equals(country, true) }
             .sortedWith(compareByDescending<Server> { it.stream }.thenBy { it.city }.thenBy { it.name })
 
+    /** Países habituales para cambiar directamente en Gluetun (nombre en inglés que espera Gluetun -> etiqueta ES). */
+    val GLUETUN_COUNTRIES: List<Pair<String, String>> = PRIORITY_COUNTRIES.map { it to countryLabel(it) }
+
     /**
      * Genera un fichero WireGuard completo para [server] reutilizando la PrivateKey (y Address/DNS)
-     * del fichero Proton [baseConf] del usuario.
+     * del fichero Proton [baseConf] del usuario, incluyendo MTU = 1280 para evitar congelamientos.
      */
     fun buildConfFor(baseConf: String, server: Server): String {
         val clean = VpnController.sanitize(baseConf)
@@ -171,12 +174,15 @@ object ProtonCatalog {
             ?.takeIf { it.isNotBlank() } ?: "10.2.0.2/32"
         val dns = Regex("(?im)^\\s*DNS\\s*=\\s*(.+)$").find(clean)?.groupValues?.get(1)?.trim()
             ?.takeIf { it.isNotBlank() } ?: "10.2.0.1"
+        val mtu = Regex("(?im)^\\s*MTU\\s*=\\s*(\\d+)").find(clean)?.groupValues?.get(1)
+            ?: VpnController.DEFAULT_MTU.toString()
         return """
             [Interface]
             # Sincro TV Proton Selector
             PrivateKey = $privKey
             Address = $addr
             DNS = $dns
+            MTU = $mtu
 
             [Peer]
             # ${server.name} (${server.countryEs}${if (server.city.isNotBlank()) " · ${server.city}" else ""})

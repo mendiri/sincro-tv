@@ -4,13 +4,16 @@ import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
+import es.sincro.tv.player.StreamWatchdog
 import es.sincro.tv.player.VideoConfig
 import es.sincro.tv.ui.QrCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class NetAndVpnTest {
     @Test
@@ -45,9 +48,14 @@ class NetAndVpnTest {
         """.trimIndent()
         val cfg = VpnController.buildConfig(conf)
         assertEquals(2, cfg.`interface`.addresses.size)
+        assertEquals(1280, cfg.`interface`.mtu.orElse(-1))
         assertEquals("178.249.212.171", VpnController.extractEndpointHost(conf))
         assertEquals("Proton FR#465", Prefs.extractWgCommentName(conf))
         assertTrue(VpnController.keyReport(conf).last().contains("se lee bien"))
+
+        // Si ya trae MTU explícita, debe respetarla
+        val withMtu = conf.replace("DNS = ", "MTU = 1360\nDNS = ")
+        assertEquals(1360, VpnController.buildConfig(withMtu).`interface`.mtu.orElse(-1))
     }
 
     @Test
@@ -99,8 +107,53 @@ class NetAndVpnTest {
             Endpoint = 1.2.3.4:51820
         """.trimIndent()
         val gen = ProtonCatalog.buildConfFor(baseConf, list.first())
+        assertTrue("Debe incluir MTU = 1280", gen.contains("MTU = 1280"))
         val parsed = VpnController.buildConfig(gen)
+        assertEquals(1280, parsed.`interface`.mtu.orElse(-1))
         assertEquals("149.102.245.129:51820", parsed.peers.single().endpoint.get().toString())
         assertTrue(VpnController.keyReport(gen).last().contains("se lee bien"))
+    }
+
+    @Test
+    fun gluetunPatchPaisConservaEstructuraValida() {
+        val patch = GluetunClient.buildCountryPatchJson("Germany")
+        val sel = patch.getJSONObject("provider").getJSONObject("server_selection")
+        assertEquals("Germany", sel.getJSONArray("countries").getString(0))
+        assertEquals(0, sel.getJSONArray("cities").length())
+        assertEquals(0, sel.getJSONArray("hostnames").length())
+        assertEquals(0, sel.getJSONArray("names").length())
+    }
+
+    @Test
+    fun watchdogDetectaImagenCongeladaYBufferAtascado() {
+        val wd = StreamWatchdog(frozenTimeoutMs = 10_000L, bufferingTimeoutMs = 16_000L)
+        // Reproducción normal avanzando posición y frames
+        assertNull(wd.check(1_000L, isReady = true, isBuffering = false, playWhenReady = true, positionMs = 1000L, renderedFrames = 50L))
+        assertNull(wd.check(5_000L, isReady = true, isBuffering = false, playWhenReady = true, positionMs = 5000L, renderedFrames = 250L))
+        // Se congela en posición 5000 y 250 frames durante 10 s
+        assertNull(wd.check(10_000L, isReady = true, isBuffering = false, playWhenReady = true, positionMs = 5000L, renderedFrames = 250L))
+        val frozenReason = wd.check(15_000L, isReady = true, isBuffering = false, playWhenReady = true, positionMs = 5000L, renderedFrames = 250L)
+        assertNotNull(frozenReason)
+        assertTrue(frozenReason!!.contains("congelada"))
+
+        // En pausa nunca dispara
+        assertNull(wd.check(30_000L, isReady = true, isBuffering = false, playWhenReady = false, positionMs = 5000L, renderedFrames = 250L))
+
+        // Buffer atascado durante 16 s
+        assertNull(wd.check(40_000L, isReady = false, isBuffering = true, playWhenReady = true, positionMs = 5000L, renderedFrames = 250L))
+        val bufReason = wd.check(56_500L, isReady = false, isBuffering = true, playWhenReady = true, positionMs = 5000L, renderedFrames = 250L)
+        assertNotNull(bufReason)
+        assertTrue(bufReason!!.contains("buffer"))
+    }
+
+    @Test
+    fun assetsWebNoUsanJsonStringifyEnOnclick() {
+        val webDir = listOf(File("src/main/assets/web"), File("app/src/main/assets/web")).first { it.isDirectory }
+        val files = listOf("index.html", "mando.html", "canales.html")
+        val brokenPattern = Regex("""onclick\s*=\s*"[^"]*JSON\.stringify""")
+        for (name in files) {
+            val content = File(webDir, name).readText()
+            assertFalse("$name no debe usar JSON.stringify dentro de onclick=\"...\"", brokenPattern.containsMatchIn(content))
+        }
     }
 }

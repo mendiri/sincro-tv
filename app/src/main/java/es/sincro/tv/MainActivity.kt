@@ -1,11 +1,12 @@
 package es.sincro.tv
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
@@ -38,6 +39,7 @@ import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.ui.QrCode
+import es.sincro.tv.ui.TvDialogs
 import es.sincro.tv.ui.Ui
 import es.sincro.tv.ui.Ui.background
 import es.sincro.tv.ui.Ui.badge
@@ -63,6 +65,7 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
     private val app get() = App.instance
     private val scope = MainScope()
+    private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var status: TextView
     private lateinit var help: TextView
@@ -84,6 +87,21 @@ class MainActivity : Activity() {
     private var searching = false
     private var lastBackPressMs = 0L
     private var lastMappingCount = -1
+
+    /** Actualiza cada 60 s los badges EN VIVO y minutos transcurridos mientras la guía está visible. */
+    private val liveTick = object : Runnable {
+        override fun run() {
+            if (lastAll.isNotEmpty() && !loading) showMatches(lastAll)
+            ui.postDelayed(this, 60_000L)
+        }
+    }
+
+    /** Detiene la radio de fondo tras 90 s si la app se queda en segundo plano sin reproductor activo (ej. botón Home). */
+    private val bgRadioStop = Runnable {
+        if (PlayerStateBus.controller == null) {
+            app.radio.stop()
+        }
+    }
 
     private fun filterLabel() = if (app.prefs.onlyTeams) "★ Lo que sigo" else "☰ Todo"
 
@@ -185,7 +203,7 @@ class MainActivity : Activity() {
         val p = app.prefs
         if (p.m3u.isBlank()) {
             help.visibility = View.VISIBLE
-            help.text = "Primero hay que configurar Sincro TV 2.0.\n\n" +
+            help.text = "Primero hay que configurar Sincro TV 3.0.\n\n" +
                 "Pulsa «Ajustes · QR» arriba para escanear el código con el móvil, o abre en tu navegador:\n\n" +
                 "    ${settingsUrl()}\n\n" +
                 "Ahí configuras tu lista IPTV, el proxy de Gluetun (Raspberry) y/o tus perfiles de Proton VPN."
@@ -198,7 +216,7 @@ class MainActivity : Activity() {
 
         if (adapter.itemCount == 0) {
             GuideCache.load(filesDir)?.let { cached ->
-                showMatches(Schedule.upcoming(cached, Clock.madrid()))
+                showMatches(Schedule.upcoming(cached, Clock.local()))
             }
         }
 
@@ -327,40 +345,66 @@ class MainActivity : Activity() {
         val p = app.prefs
         val profiles = p.vpnProfiles()
         val recents = p.recentProtonServers()
-        val items = mutableListOf<Pair<String, () -> Unit>>()
-
-        // Selector completo estilo app de Proton
-        items += "🌍 Selector de países Proton VPN (todos los servidores)" to { openProtonCountryPicker() }
-
-        // Recientes de Proton en 1 clic
-        for (srv in recents.take(4)) {
-            val active = !Net.viaRaspberry && app.vpn.state == Tunnel.State.UP && p.activeVpnProfileId == "proton:${srv.name}"
-            val mark = if (active) "🔒 " else "⚡ "
-            items += "${mark}Proton: ${srv.fullLabel}" to { connectProtonServer(srv) }
-        }
+        val opts = mutableListOf<TvDialogs.Option>()
 
         if (p.proxy.isNotBlank()) {
-            items += "🔄 Rotar servidor VPN en Raspberry (Gluetun)" to {
+            opts += TvDialogs.Option(
+                title = "🌍 Cambiar país en Gluetun (Raspberry Pi)",
+                subtitle = "WireGuard en kernel · más rápido y estable en casa",
+                badge = if (Net.viaRaspberry) "Activo" else "Recomendado",
+                badgeColor = Ui.OK,
+                selected = Net.viaRaspberry,
+            ) { openGluetunCountryPicker() }
+
+            opts += TvDialogs.Option(
+                title = "🔄 Rotar servidor en Gluetun (Raspberry Pi)",
+                subtitle = "Obtiene una IP fresca en el país actual",
+            ) {
                 runNetworkAction("Reiniciando túnel VPN en Gluetun…") {
                     val st = GluetunClient.restartTunnel(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                    Net.updateExitInfo(st)
                     Net.prepare(app, forceCheck = true)
                     if (st.controlReachable && st.vpnRunning) "Gluetun reconectado: ${st.summary()}"
                     else st.error ?: "No se pudo reiniciar Gluetun."
                 }
             }
-            items += "🔍 Comprobar salida actual de Gluetun (${p.proxy})" to {
+
+            opts += TvDialogs.Option(
+                title = "🔍 Comprobar salida actual de Gluetun",
+                subtitle = "Proxy ${p.proxy}" + (p.gluetunControl.takeIf { it.isNotBlank() }?.let { " · Control $it" } ?: ""),
+            ) {
                 runNetworkAction("Comprobando salida de Gluetun…") {
                     val st = GluetunClient.status(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                    Net.updateExitInfo(st)
                     val proxyMsg = Net.testProxy(p.proxy)
                     if (st.controlReachable) "Control: ${st.summary()}\nProxy: $proxyMsg" else "Proxy: $proxyMsg\n(${st.error})"
                 }
             }
         }
 
+        // Selector local WireGuard en Fire TV (viajes)
+        opts += TvDialogs.Option(
+            title = "🔒 Selector Proton WireGuard en Fire TV",
+            subtitle = "Túnel local con MTU 1280 automático (ideal para viajes)",
+        ) { openProtonCountryPicker() }
+
+        for (srv in recents.take(4)) {
+            val active = !Net.viaRaspberry && app.vpn.state == Tunnel.State.UP && p.activeVpnProfileId == "proton:${srv.name}"
+            opts += TvDialogs.Option(
+                title = (if (active) "🔒 " else "⚡ ") + "Proton Fire TV: ${srv.fullLabel}",
+                badge = if (active) "Activo" else null,
+                selected = active,
+            ) { connectProtonServer(srv) }
+        }
+
         // Modos de red
         for (mode in NetworkMode.values()) {
-            val mark = if (p.networkMode == mode) "✓ " else "   "
-            items += "${mark}Modo: ${mode.label}" to {
+            val sel = p.networkMode == mode
+            opts += TvDialogs.Option(
+                title = (if (sel) "✓ " else "") + "Modo: ${mode.label}",
+                badge = if (sel) "Actual" else null,
+                selected = sel,
+            ) {
                 p.networkMode = mode
                 runNetworkAction("Aplicando ${mode.label}…") {
                     val err = Net.prepare(app, forceCheck = true)
@@ -372,8 +416,11 @@ class MainActivity : Activity() {
         // Perfiles .conf manuales guardados
         for (prof in profiles) {
             val active = !Net.viaRaspberry && p.activeVpnProfileId == prof.id && app.vpn.state == Tunnel.State.UP
-            val mark = if (active) "🔒 " else "   "
-            items += "${mark}Perfil .conf: ${prof.name}" to {
+            opts += TvDialogs.Option(
+                title = (if (active) "🔒 " else "") + "Perfil .conf: ${prof.name}",
+                badge = if (active) "Activo" else null,
+                selected = active,
+            ) {
                 p.selectVpnProfile(prof.id)
                 p.networkMode = NetworkMode.WIREGUARD
                 val consent = VpnService.prepare(this)
@@ -388,61 +435,112 @@ class MainActivity : Activity() {
             }
         }
 
-        // Perfil de buffer rápido
-        items += "🎞 Buffer actual: ${p.bufferProfile.label} (cambiar)" to { showBufferDialog() }
+        opts += TvDialogs.Option(
+            title = "🎞 Buffer de vídeo: ${p.bufferProfile.label}",
+            subtitle = "Cambiar colchón anti-tirones de ExoPlayer",
+        ) { showBufferDialog() }
 
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Red, Gluetun y Proton VPN")
-            .setItems(items.map { it.first }.toTypedArray()) { _, idx -> items[idx].second() }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        TvDialogs.showList(
+            this,
+            "Red, Gluetun y Proton VPN",
+            subtitle = Net.activeRouteLabel(app),
+            options = opts,
+            widthDp = 620,
+        )
+    }
+
+    private fun openGluetunCountryPicker() {
+        val p = app.prefs
+        val opts = ProtonCatalog.GLUETUN_COUNTRIES.map { (en, es) ->
+            val current = Net.lastExitCountry.contains(en, true)
+            TvDialogs.Option(
+                title = (if (current) "✓ " else "") + es,
+                subtitle = en,
+                badge = if (current) "Actual" else null,
+                selected = current,
+            ) {
+                runNetworkAction("Cambiando país en Gluetun a $es…") {
+                    val st = GluetunClient.switchCountry(p.proxy, p.gluetunControl, p.gluetunApiKey, en)
+                    if (st.controlReachable && st.vpnRunning) {
+                        Net.updateExitInfo(st)
+                        if (p.networkMode == NetworkMode.WIREGUARD) p.networkMode = NetworkMode.GLUETUN
+                        Net.prepare(app, forceCheck = true)
+                        "Gluetun conectado en $es:\n${st.summary()}"
+                    } else {
+                        st.error ?: "No se pudo cambiar de país en Gluetun."
+                    }
+                }
+            }
+        }
+        TvDialogs.showList(
+            this,
+            "Gluetun · Elige país (Raspberry Pi)",
+            subtitle = "Cambia el servidor de Proton en la Raspberry sin perder velocidad",
+            options = opts,
+            negativeLabel = "Atrás",
+            onNegative = { showNetworkDialog() },
+        )
     }
 
     private fun openProtonCountryPicker(forceRefresh: Boolean = false) {
         if (app.prefs.protonBaseConf() == null) {
-            AlertDialog.Builder(this, Ui.DIALOG)
-                .setTitle("Falta tu clave de Proton")
-                .setMessage("Para usar el selector de todos los servidores de Proton, sube primero un fichero .conf cualquiera de Proton desde la web de Ajustes (${settingsUrl()}).\n\nSincro TV reutilizará tu PrivateKey para conectar a cualquier país.")
-                .setPositiveButton("Vale", null)
-                .show()
+            TvDialogs.showMessage(
+                this,
+                "Falta tu clave de Proton",
+                "Para usar el selector local de servidores de Proton en el Fire TV, sube primero un fichero .conf desde Ajustes (${settingsUrl()}).\n\nSincro TV reutilizará tu PrivateKey con MTU = 1280 automático.",
+            )
             return
         }
-        val dlg = AlertDialog.Builder(this, Ui.DIALOG).setMessage("Cargando catálogo de servidores Proton…").setCancelable(false).show()
+        val (dlg, _) = TvDialogs.showProgress(this, "Cargando catálogo de servidores Proton…")
         scope.launch {
             val res = withContext(Dispatchers.IO) { runCatching { ProtonCatalog.load(filesDir, forceRefresh) } }
             dlg.dismiss()
             res.onFailure { e ->
-                AlertDialog.Builder(this@MainActivity, Ui.DIALOG).setTitle("Catálogo Proton")
-                    .setMessage("No se pudo cargar la lista: ${e.message}")
-                    .setPositiveButton("Vale", null).show()
+                TvDialogs.showMessage(this@MainActivity, "Catálogo Proton", "No se pudo cargar la lista: ${e.message}")
             }.onSuccess { servers ->
                 val countries = ProtonCatalog.countries(servers)
-                val labels = arrayOf("🔄 Actualizar catálogo de servidores (${servers.size})") +
-                    countries.map { "${it.labelEs}  (${it.count} servidores)" }.toTypedArray()
-                AlertDialog.Builder(this@MainActivity, Ui.DIALOG)
-                    .setTitle("Proton VPN · Elige país (${countries.size})")
-                    .setItems(labels) { _, i ->
-                        if (i == 0) openProtonCountryPicker(forceRefresh = true)
-                        else openProtonServerPicker(servers, countries[i - 1])
+                val opts = mutableListOf(
+                    TvDialogs.Option("🔄 Actualizar catálogo de servidores (${servers.size})") {
+                        openProtonCountryPicker(forceRefresh = true)
+                    },
+                )
+                countries.forEach { c ->
+                    opts += TvDialogs.Option(c.labelEs, subtitle = "${c.count} servidores") {
+                        openProtonServerPicker(servers, c)
                     }
-                    .setNegativeButton("Cerrar", null)
-                    .show()
+                }
+                TvDialogs.showList(
+                    this@MainActivity,
+                    "Proton WireGuard (Fire TV) · Elige país (${countries.size})",
+                    options = opts,
+                )
             }
         }
     }
 
     private fun openProtonServerPicker(all: List<ProtonCatalog.Server>, country: ProtonCatalog.CountrySummary) {
         val list = ProtonCatalog.serversIn(all, country.country)
-        val labels = arrayOf("⚡ Conectar al más rápido de ${country.labelEs} (test automático)") +
-            list.take(60).map { s -> "${s.displayName}" + if (s.stream) "  ★" else "" }.toTypedArray()
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("${country.labelEs} (${list.size} servidores)")
-            .setItems(labels) { _, idx ->
-                if (idx == 0) connectFastestProtonInCountry(all, country)
-                else connectProtonServer(list[idx - 1])
-            }
-            .setNegativeButton("Atrás") { _, _ -> openProtonCountryPicker() }
-            .show()
+        val opts = mutableListOf(
+            TvDialogs.Option(
+                title = "⚡ Conectar al más rápido de ${country.labelEs}",
+                subtitle = "Test de latencia automático",
+                badge = "Auto",
+                badgeColor = Ui.ACCENT,
+            ) { connectFastestProtonInCountry(all, country) },
+        )
+        list.take(60).forEach { s ->
+            opts += TvDialogs.Option(
+                title = s.displayName,
+                badge = if (s.stream) "Streaming" else null,
+            ) { connectProtonServer(s) }
+        }
+        TvDialogs.showList(
+            this,
+            "${country.labelEs} (${list.size} servidores)",
+            options = opts,
+            negativeLabel = "Atrás",
+            onNegative = { openProtonCountryPicker() },
+        )
     }
 
     private fun connectFastestProtonInCountry(all: List<ProtonCatalog.Server>, country: ProtonCatalog.CountrySummary) {
@@ -480,30 +578,29 @@ class MainActivity : Activity() {
     }
 
     private fun showBufferDialog() {
-        val all = BufferProfile.values()
-        val labels = all.map { (if (it == app.prefs.bufferProfile) "✓ " else "   ") + it.label }.toTypedArray()
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Colchón de vídeo (anti-tirones)")
-            .setItems(labels) { _, i ->
-                app.prefs.bufferProfile = all[i]
-                Toast.makeText(this, "Buffer: ${all[i].label}", Toast.LENGTH_SHORT).show()
+        val opts = BufferProfile.values().map { bp ->
+            val sel = bp == app.prefs.bufferProfile
+            TvDialogs.Option(
+                title = (if (sel) "✓ " else "") + bp.label,
+                badge = if (sel) "Actual" else null,
+                selected = sel,
+            ) {
+                app.prefs.bufferProfile = bp
+                Toast.makeText(this, "Buffer: ${bp.label}", Toast.LENGTH_SHORT).show()
                 lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
             }
-            .show()
+        }
+        TvDialogs.showList(this, "Colchón de vídeo (anti-tirones)", options = opts)
     }
 
     private fun runNetworkAction(progressText: String, action: () -> String) {
-        val dlg = AlertDialog.Builder(this, Ui.DIALOG).setMessage(progressText).setCancelable(false).show()
+        val (dlg, _) = TvDialogs.showProgress(this, progressText)
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching(action).getOrElse { "Error: ${it.message}" } }
             dlg.dismiss()
             updateNetButtonLabel()
             lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
-            AlertDialog.Builder(this@MainActivity, Ui.DIALOG)
-                .setTitle("Red / VPN")
-                .setMessage(result)
-                .setPositiveButton("Vale", null)
-                .show()
+            TvDialogs.showMessage(this@MainActivity, "Red / VPN", result)
         }
     }
 
@@ -513,38 +610,38 @@ class MainActivity : Activity() {
         val url = settingsUrl()
         val box = vbox().apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(16), dp(24), dp(8))
+            setPadding(dp(8), dp(6), dp(8), dp(4))
         }
         val qrWrap = hbox().apply { gravity = Gravity.CENTER }
         runCatching { QrCode.toBitmap("$url/mando", 280) }.getOrNull()?.let { bmp ->
             val col = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
-            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(180), dp(180)))
+            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(170), dp(170)))
             col.addView(text(13f, Ui.MUTED).apply { text = "Mando en directo (/mando)"; setPadding(0, dp(6), 0, 0) })
             qrWrap.addView(col.margins(r = dp(24)))
         }
         runCatching { QrCode.toBitmap(url, 280) }.getOrNull()?.let { bmp ->
             val col = vbox().apply { gravity = Gravity.CENTER_HORIZONTAL }
-            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(180), dp(180)))
+            col.addView(ImageView(this).apply { setImageBitmap(bmp) }, lp(dp(170), dp(170)))
             col.addView(text(13f, Ui.MUTED).apply { text = "Ajustes y canales"; setPadding(0, dp(6), 0, 0) })
             qrWrap.addView(col)
         }
         box.addView(qrWrap)
-        box.addView(
-            text(15f, Ui.FG).apply {
-                text = "\nDirección web (misma wifi): $url\n" +
-                    "PIN para exportar claves: ${app.prefs.sessionPin}\n" +
-                    "Retardo radio: ${fmtSec(app.prefs.delay)} s  ·  Audio: ${app.prefs.audioMixMode.label}\n" +
-                    "Buffer: ${app.prefs.bufferProfile.label}  ·  AFR 50/60 Hz: ${if (app.prefs.autoFrameRate) "Sí" else "No"}\n" +
-                    "Canales emparejados: ${app.prefs.mappingCount()}  ·  v${Updater.installedName(this@MainActivity)}"
-                setLineSpacing(0f, 1.25f)
-            },
+        val infoMsg = "Dirección web (misma wifi): $url\n" +
+            "PIN para exportar claves: ${app.prefs.sessionPin}\n" +
+            "Zona horaria: ${Clock.localZone().id}  ·  Retardo radio: ${fmtSec(app.prefs.delay)} s\n" +
+            "Buffer: ${app.prefs.bufferProfile.label}  ·  AFR 50/60 Hz: ${if (app.prefs.autoFrameRate) "Sí" else "No"}\n" +
+            "Canales emparejados: ${app.prefs.mappingCount()}  ·  v${Updater.installedName(this@MainActivity)}"
+
+        TvDialogs.showMessage(
+            this,
+            "Ajustes y mando móvil",
+            infoMsg,
+            positiveLabel = "Vale",
+            neutralLabel = "Buscar actualización",
+            onNeutral = { checkUpdate(silent = false) },
+            customContent = box,
+            widthDp = 600,
         )
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Ajustes y mando móvil")
-            .setView(box)
-            .setPositiveButton("Vale", null)
-            .setNeutralButton("Buscar actualización") { _, _ -> checkUpdate(silent = false) }
-            .show()
     }
 
     // ---------- Lista de partidos con secciones EN DIRECTO / HOY / MAÑANA ----------
@@ -568,6 +665,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildSubText(m: Match, countries: Map<String, String?>): String {
+        val refs = m.refs
+        val orderedChans = m.channels.indices.sortedByDescending { i ->
+            (countries[refs[i]] ?: Countries.ofStationName(m.channels[i])) == "16"
+        }
+        val formatted = orderedChans.map { i ->
+            val s = m.channels[i]
+            if (app.prefs.hasMapping(refs[i])) "✓ $s" else s
+        }
+        val shown = if (formatted.size > 6) {
+            formatted.take(6).joinToString(", ") + " y ${formatted.size - 6} más"
+        } else {
+            formatted.joinToString(", ")
+        }
+        val comp = if (m.isFootball) m.competition else "${m.sport} · ${m.competition}"
+        return listOf(comp, shown.ifBlank { "Sin canal en la guía" }).filter { it.isNotBlank() }.joinToString("   ·   ")
+    }
+
     private fun showMatches(all: List<Match>) {
         lastAll = all
         if (::filterBtn.isInitialized) filterBtn.text = filterLabel()
@@ -585,8 +700,9 @@ class MainActivity : Activity() {
             ms = ms.filter { it.sport == selectedSport }
         }
 
-        val now = Clock.madrid()
+        val now = Clock.local()
         val today = Schedule.formatDate(now)
+        val countries = Stations.countryIndex(filesDir)
         val mineSet = ms.filter { Follow.followsTeam(teams, it) }.toSet()
 
         fun orderByMine(l: List<Match>): List<Match> {
@@ -601,15 +717,15 @@ class MainActivity : Activity() {
         val rows = ArrayList<Row>()
         if (liveList.isNotEmpty()) {
             rows += Row.Section("●  EN DIRECTO AHORA (${liveList.size})", live = true)
-            liveList.forEach { m -> rows += Row.Item(m, m in mineSet, m.liveProgress(now), mappedCount(m)) }
+            liveList.forEach { m -> rows += Row.Item(m, m in mineSet, m.liveProgress(now), mappedCount(m), buildSubText(m, countries)) }
         }
         if (todayUpcoming.isNotEmpty()) {
             rows += Row.Section("HOY (${todayUpcoming.size})", live = false)
-            todayUpcoming.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m)) }
+            todayUpcoming.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
         }
         if (tomorrowList.isNotEmpty()) {
             rows += Row.Section("MAÑANA (${tomorrowList.size})", live = false)
-            tomorrowList.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m)) }
+            tomorrowList.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
         }
 
         val hadFocus = list.focusedChild != null || currentFocus === filterBtn
@@ -645,47 +761,65 @@ class MainActivity : Activity() {
                     askUpdate(rel)
                 }
             } else if (!silent) {
-                AlertDialog.Builder(this@MainActivity, Ui.DIALOG).setTitle("Actualizaciones")
-                    .setMessage(r.exceptionOrNull()?.let { "No he podido comprobarlo: ${it.message}" } ?: "Ya tienes la última versión (${Updater.installedName(this@MainActivity)}).")
-                    .setPositiveButton("Vale", null).show()
+                TvDialogs.showMessage(
+                    this@MainActivity,
+                    title = "Actualizaciones",
+                    message = r.exceptionOrNull()?.let { "No he podido comprobarlo: ${it.message}" }
+                        ?: "Ya tienes la última versión (${Updater.installedName(this@MainActivity)}).",
+                )
             }
         }
     }
 
     private fun askUpdate(rel: Updater.Release) {
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Nueva versión ${rel.versionName}")
-            .setMessage((rel.notes.ifBlank { "Hay una versión nueva de Sincro TV." }) + "\n\n¿La instalo ahora? Tus ajustes y canales se conservan.")
-            .setPositiveButton("Actualizar") { _, _ -> startUpdate(rel) }
-            .setNegativeButton("Más tarde", null)
-            .show()
+        TvDialogs.showMessage(
+            this,
+            title = "Nueva versión ${rel.versionName}",
+            message = (rel.notes.ifBlank { "Hay una versión nueva de Sincro TV." }) +
+                "\n\n¿La instalo ahora? Tus ajustes y canales se conservan.",
+            positiveLabel = "Actualizar",
+            onPositive = { startUpdate(rel) },
+            negativeLabel = "Más tarde",
+        )
     }
 
     private fun startUpdate(rel: Updater.Release) {
         if (!Updater.canInstall(this)) {
-            AlertDialog.Builder(this, Ui.DIALOG)
-                .setTitle("Falta un permiso")
-                .setMessage("Sincro TV necesita permiso para instalar apps desconocidas.\n\nActívalo en Ajustes → Mi Fire TV → Opciones para desarrolladores → Instalar apps desconocidas → Sincro TV.")
-                .setPositiveButton("Abrir ajustes") { _, _ ->
+            TvDialogs.showMessage(
+                this,
+                title = "Falta un permiso",
+                message = "Sincro TV necesita permiso para instalar apps desconocidas.\n\nActívalo en Ajustes → Mi Fire TV → Opciones para desarrolladores → Instalar apps desconocidas → Sincro TV.",
+                positiveLabel = "Abrir ajustes",
+                onPositive = {
                     if (!Updater.openInstallPermission(this)) {
-                        AlertDialog.Builder(this, Ui.DIALOG).setMessage("Actívalo manualmente en Ajustes → Mi Fire TV → Opciones para desarrolladores.")
-                            .setPositiveButton("Vale", null).show()
+                        TvDialogs.showMessage(
+                            this,
+                            title = "Permiso manual",
+                            message = "Actívalo manualmente en Ajustes → Mi Fire TV → Opciones para desarrolladores.",
+                        )
                     }
-                }
-                .setNegativeButton("Cancelar", null)
-                .show()
+                },
+                negativeLabel = "Cancelar",
+            )
             return
         }
-        val dlg = AlertDialog.Builder(this, Ui.DIALOG).setTitle("Descargando ${rel.versionName}…").setMessage("0 %").setCancelable(false).show()
+        val (dlg, setMsg) = TvDialogs.showProgress(this, "Descargando ${rel.versionName}… 0 %")
         scope.launch {
             val f = withContext(Dispatchers.IO) {
-                runCatching { Updater.download(this@MainActivity, rel) { pc -> runOnUiThread { dlg.setMessage("$pc %") } } }
+                runCatching {
+                    Updater.download(this@MainActivity, rel) { pc ->
+                        runOnUiThread { setMsg("Descargando ${rel.versionName}… $pc %") }
+                    }
+                }
             }
             dlg.dismiss()
             f.onSuccess { Updater.install(this@MainActivity, it) }
                 .onFailure {
-                    AlertDialog.Builder(this@MainActivity, Ui.DIALOG).setTitle("No se ha podido actualizar").setMessage(it.message)
-                        .setPositiveButton("Vale", null).show()
+                    TvDialogs.showMessage(
+                        this@MainActivity,
+                        title = "No se ha podido actualizar",
+                        message = it.message ?: it.javaClass.simpleName,
+                    )
                 }
         }
     }
@@ -800,14 +934,24 @@ class MainActivity : Activity() {
             m.channels.isEmpty() -> openPicker(null, null, m.title)
             m.channels.size == 1 && !forceChoose -> openPicker(refs[0], m.channels[0], m.title)
             else -> {
-                val labels = m.channels.mapIndexed { i, s -> if (app.prefs.mapping(refs[i]) != null) "✓  $s" else s }.toTypedArray()
-                AlertDialog.Builder(this, Ui.DIALOG)
-                    .setTitle(if (forceChoose) "¿Qué canal quieres emparejar?" else "¿Qué canal?")
-                    .setItems(labels) { _, i ->
-                        val mp = app.prefs.mapping(refs[i])
+                val options = m.channels.mapIndexed { i, s ->
+                    val mp = app.prefs.mapping(refs[i])
+                    TvDialogs.Option(
+                        title = s,
+                        subtitle = mp?.name ?: "Sin canal emparejado",
+                        badge = if (mp != null) "✓ Asignado" else null,
+                        badgeColor = Ui.OK,
+                        selected = mp != null,
+                    ) {
                         if (mp != null && !forceChoose) play(mp, m.title) else openPicker(refs[i], m.channels[i], m.title)
                     }
-                    .show()
+                }
+                TvDialogs.showList(
+                    this,
+                    title = if (forceChoose) "¿Qué canal quieres emparejar?" else "¿Qué canal?",
+                    subtitle = m.title,
+                    options = options,
+                )
             }
         }
     }
@@ -827,6 +971,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        ui.removeCallbacks(bgRadioStop)
+        ui.removeCallbacks(liveTick)
+        ui.postDelayed(liveTick, 60_000L)
         updateNetButtonLabel()
         // Evita reconstruir toda la lista al volver de un partido si no cambiaron las asignaciones (vuelta instantánea)
         val mc = app.prefs.mappingCount()
@@ -835,6 +982,19 @@ class MainActivity : Activity() {
             showMatches(lastAll)
         } else if (lastMappingCount < 0) {
             lastMappingCount = mc
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(liveTick)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isFinishing) {
+            ui.removeCallbacks(bgRadioStop)
+            ui.postDelayed(bgRadioStop, 90_000L)
         }
     }
 
@@ -857,6 +1017,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        ui.removeCallbacksAndMessages(null)
         scope.cancel()
         if (isFinishing) {
             app.onConfigChanged = null
@@ -871,7 +1032,7 @@ class MainActivity : Activity() {
 
     private sealed class Row {
         data class Section(val label: String, val live: Boolean) : Row()
-        data class Item(val m: Match, val mine: Boolean, val live: Pair<Float, Int>?, val mapped: Int) : Row()
+        data class Item(val m: Match, val mine: Boolean, val live: Pair<Float, Int>?, val mapped: Int, val subText: String) : Row()
     }
 
     private inner class MatchAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -984,19 +1145,7 @@ class MainActivity : Activity() {
                     } else {
                         h.mappedBadge.visibility = View.GONE
                     }
-                    val refs = m.refs
-                    val countries = Stations.countryIndex(filesDir)
-                    // En la tarjeta del partido muestra primero los canales españoles
-                    val orderedChans = m.channels.indices.sortedByDescending { i ->
-                        (countries[refs[i]] ?: Countries.ofStationName(m.channels[i])) == "16"
-                    }
-                    val chans = orderedChans.joinToString(", ") { i ->
-                        val s = m.channels[i]
-                        if (app.prefs.hasMapping(refs[i])) "✓ $s" else s
-                    }
-                    val shown = if (m.channels.size > 6) chans.split(", ").take(6).joinToString(", ") + " y ${m.channels.size - 6} más" else chans
-                    val comp = if (m.isFootball) m.competition else "${m.sport} · ${m.competition}"
-                    h.sub.text = listOf(comp, shown.ifBlank { "Sin canal en la guía" }).filter { it.isNotBlank() }.joinToString("   ·   ")
+                    h.sub.text = r.subText
                     h.row.setOnClickListener { onMatch(m, false) }
                     h.row.setOnLongClickListener { onMatch(m, true); true }
                 }

@@ -60,4 +60,25 @@ class DelayTest {
         p.flush()
         assertTrue("El historial debería conservarse tras reconexión", p.historySeconds() >= 2.9f)
     }
+
+    @Test
+    fun buffersReutilizadosConTamaniosVariables() {
+        val p = proc(500)
+        // Alimenta bloques de tamaños distintos (pequeño -> grande -> mediano) para validar scratch buffers reutilizados
+        val b1 = feed(p, 1, 200)
+        assertEquals(200, b1.size)
+        assertEquals(0, b1.max().toInt())
+
+        val b2 = feed(p, 201, 1000)
+        assertEquals(1000, b2.size)
+        // Las primeras 300 muestras aún son silencio (200+300=500 ms de retardo); desde índice 300 salen 1..700
+        assertEquals(0, b2[299].toInt())
+        assertEquals(1, b2[300].toInt())
+        assertEquals(700, b2[999].toInt())
+
+        val b3 = feed(p, 1201, 400)
+        assertEquals(400, b3.size)
+        assertEquals(701, b3[0].toInt())
+        assertEquals(1100, b3[399].toInt())
+    }
 }

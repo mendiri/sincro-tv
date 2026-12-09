@@ -1,7 +1,6 @@
 package es.sincro.tv
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
@@ -42,7 +41,9 @@ import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.player.DelayAudioProcessor
 import es.sincro.tv.player.PlayerStateBus
+import es.sincro.tv.player.StreamWatchdog
 import es.sincro.tv.player.VideoConfig
+import es.sincro.tv.ui.TvDialogs
 import es.sincro.tv.ui.Ui
 import es.sincro.tv.ui.Ui.badge
 import es.sincro.tv.ui.Ui.button
@@ -62,16 +63,10 @@ import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
- * Reproductor IPTV + Radio sincronizada v2.3:
- * - Controles cómodos en el mando Fire TV:
- *   · OK: abre barra rápida interactiva (Canales, Pista multiaudio TV, Modo audio, Sincronizar, Emisora, Red/VPN).
- *   · ←/→ o CH-/CH+: cambiar de canal al instante (cuando la barra está cerrada).
- *   · ↑/↓: retardo de radio ±0,5 s (fino).
- *   · ⏪/⏩: retardo de radio ±5 s (grueso).
- *   · ▶❚❚: alternar Solo radio → Radio + estadio → Solo tele.
- *   · ≡ (Menú): cajón lateral completo.
- *   · Atrás: cierra barra/menú o sale al instante sin bloquear el Fire TV.
- * - Selector real de pistas multiaudio (ExoPlayer TrackSelectionOverride) sin cortar la imagen.
+ * Reproductor IPTV + Radio sincronizada v3.0:
+ * - Watchdog de imagen congelada (reconecta o salta al siguiente canal si no avanzan frames).
+ * - Cambio de país directo en Gluetun (Raspberry Pi) sin bajar a WireGuard local del Fire TV.
+ * - Diálogos nativos 10-foot UI (TvDialogs) coherentes con Sincro TV.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : Activity(), PlayerStateBus.Controller {
@@ -79,6 +74,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private val prefs get() = app.prefs
     private val scope = MainScope()
     private val ui = Handler(Looper.getMainLooper())
+    private val watchdog = StreamWatchdog()
 
     private lateinit var playerView: PlayerView
     private lateinit var center: TextView
@@ -115,6 +111,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private var candidates = listOf<String>()
     private var current = 0
     private var attempts = 0
+    private var sameUrlRecoveries = 0
     private val errors = mutableListOf<String>()
 
     private var stallStartWallMs = 0L
@@ -297,11 +294,27 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             if (overlayBox.visibility == View.VISIBLE && prefs.audioMixMode != AudioMixMode.TV_ONLY) {
                 refreshRadioBar()
             }
+            video?.let { v ->
+                val rendered = v.videoDecoderCounters?.renderedOutputBufferCount?.toLong() ?: -1L
+                val frozenReason = watchdog.check(
+                    nowWallMs = SystemClock.elapsedRealtime(),
+                    isReady = v.playbackState == Player.STATE_READY,
+                    isBuffering = v.playbackState == Player.STATE_BUFFERING,
+                    playWhenReady = v.playWhenReady,
+                    positionMs = v.currentPosition,
+                    renderedFrames = rendered,
+                )
+                if (frozenReason != null) {
+                    fail(frozenReason)
+                }
+            }
             ui.postDelayed(this, 1000)
         }
     }
 
     private fun startVideo() {
+        watchdog.reset()
+        sameUrlRecoveries = 0
         video?.release()
         audioTracks = emptyList()
         val player = VideoConfig.buildExoPlayer(this, prefs.bufferProfile, app.playlist.userAgent)
@@ -455,6 +468,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private fun load() {
         val p = video ?: return
         val url = candidates.getOrNull(current) ?: return
+        watchdog.reset()
         center.visibility = View.VISIBLE
         center.text = if (attempts == 0 && current == 0) "Cargando ${chans.getOrNull(chIdx)?.name ?: "canal"}…"
         else "Probando alternativa (${current + 1}/${candidates.size})…"
@@ -470,16 +484,20 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private fun fail(reason: String) {
         if (released || finishingFast) return
         ui.removeCallbacks(loadTimeout)
+        watchdog.reset()
         val p = video ?: return
         p.stop()
-        if (wasReady) {
+        if (wasReady && sameUrlRecoveries < 2) {
+            sameUrlRecoveries++
             if (stallStartWallMs == 0L) stallStartWallMs = SystemClock.elapsedRealtime()
             wasReady = false
             center.visibility = View.VISIBLE
-            center.text = "Corte de señal ($reason). Reconectando…"
-            ui.postDelayed({ if (!released && !finishingFast) load() }, 1800)
+            center.text = "Corte de señal ($reason). Reconectando (${sameUrlRecoveries}/2)…"
+            ui.postDelayed({ if (!released && !finishingFast) load() }, 1600)
             return
         }
+        wasReady = false
+        sameUrlRecoveries = 0
         errors += "${shortUrl(candidates[current])}: $reason"
         attempts++
         current = (current + 1) % candidates.size
@@ -487,7 +505,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             val bad = chans[chIdx].name
             chIdx++
             candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
-            current = 0; attempts = 0; stallStartWallMs = 0L
+            current = 0; attempts = 0; sameUrlRecoveries = 0; stallStartWallMs = 0L
             showOverlay("«$bad» no responde. Saltando a «${chans[chIdx].name}»", long = true)
             ui.postDelayed({ if (!released && !finishingFast) load() }, 600)
             return
@@ -495,7 +513,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         if (attempts >= candidates.size) {
             center.visibility = View.VISIBLE
             center.text = "No se puede abrir este canal.\n\n" + errors.takeLast(3).joinToString("\n") +
-                "\n\nPulsa OK o MENU para cambiar de canal o rotar la VPN / Gluetun."
+                "\n\nPulsa OK o MENU para cambiar de canal o rotar Gluetun / VPN."
             return
         }
         ui.postDelayed({ if (!released && !finishingFast) load() }, 500)
@@ -560,9 +578,10 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         if (chans.isEmpty()) return
         val target = ((idx % chans.size) + chans.size) % chans.size
         ui.removeCallbacks(loadTimeout)
+        watchdog.reset()
         chIdx = target
         candidates = VideoConfig.variantsOf(chans[chIdx].url, prefs.preferredStreamExt)
-        current = 0; attempts = 0; wasReady = false; stallStartWallMs = 0L
+        current = 0; attempts = 0; sameUrlRecoveries = 0; wasReady = false; stallStartWallMs = 0L
         audioTracks = emptyList()
         errors.clear()
         video?.stop()
@@ -578,17 +597,18 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             showOverlay("Este evento solo tiene un canal asignado")
             return
         }
-        val labels = chans.mapIndexed { idx, ch ->
-            val mark = if (idx == chIdx) "▶ " else "   "
-            val q = ch.qualityBadge()?.let { " [$it]" } ?: ""
-            val site = siteNames.getOrNull(idx)?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
-            "$mark${ch.name}$q$site"
-        }.toTypedArray()
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Canales del evento (${chans.size})")
-            .setItems(labels) { _, i -> switchToChannel(i) }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        val opts = chans.mapIndexed { idx, ch ->
+            val site = siteNames.getOrNull(idx)?.takeIf { it.isNotBlank() }
+            val sub = listOfNotNull(site, ch.group.takeIf { it.isNotBlank() }).joinToString(" · ")
+            TvDialogs.Option(
+                title = (if (idx == chIdx) "▶ " else "") + ch.name,
+                subtitle = sub.takeIf { it.isNotBlank() },
+                badge = ch.qualityBadge(),
+                badgeColor = if (idx == chIdx) Ui.ACCENT else Ui.OK,
+                selected = idx == chIdx,
+            ) { switchToChannel(idx) }
+        }
+        TvDialogs.showList(this, "Canales del evento (${chans.size})", options = opts)
     }
 
     private fun showAudioTrackDialog() {
@@ -597,23 +617,27 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             showOverlay("Este canal solo ofrece 1 pista de audio (o aún está cargando)")
             return
         }
-        val labels = audioTracks.map { (if (it.selected) "✓ " else "   ") + it.label }.toTypedArray()
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Pista de audio de la emisión (${audioTracks.size})")
-            .setItems(labels) { _, i -> applyAudioTrackSelection(audioTracks[i].id) }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        val opts = audioTracks.map { tr ->
+            TvDialogs.Option(
+                title = (if (tr.selected) "✓ " else "") + tr.label,
+                badge = if (tr.selected) "Activa" else null,
+                selected = tr.selected,
+            ) { applyAudioTrackSelection(tr.id) }
+        }
+        TvDialogs.showList(this, "Pista de audio de la emisión (${audioTracks.size})", options = opts)
     }
 
     private fun showRadioStationDialog() {
         closeQuickBar()
-        val presets = RadioPreset.BUILTIN
-        val labels = presets.map { (if (prefs.radioUrl == it.url) "✓ " else "   ") + it.name }.toTypedArray()
-        AlertDialog.Builder(this, Ui.DIALOG)
-            .setTitle("Emisora de radio")
-            .setItems(labels) { _, i -> switchRadio(presets[i].name, presets[i].url) }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        val opts = RadioPreset.BUILTIN.map { pr ->
+            val sel = prefs.radioUrl == pr.url
+            TvDialogs.Option(
+                title = (if (sel) "✓ " else "") + pr.name,
+                badge = if (sel) "Activa" else null,
+                selected = sel,
+            ) { switchRadio(pr.name, pr.url) }
+        }
+        TvDialogs.showList(this, "Emisora de radio", options = opts)
     }
 
     // ---------- Cajón lateral de controles ----------
@@ -715,8 +739,26 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             rebuildDrawer()
         }
 
-        section("Red y VPN")
-        item("🌍 Elegir país Proton VPN…") {
+        if (prefs.proxy.isNotBlank()) {
+            section("Raspberry Pi · Gluetun (recomendado)")
+            if (!Net.viaRaspberry) {
+                item("🌐 Usar Raspberry (Gluetun)") {
+                    drawerScroll.visibility = View.GONE
+                    switchToGluetunLive()
+                }
+            }
+            item("🌍 Cambiar país en Gluetun…") {
+                drawerScroll.visibility = View.GONE
+                openGluetunCountryPickerLive()
+            }
+            item("🔄 Rotar túnel Gluetun") {
+                drawerScroll.visibility = View.GONE
+                rotateGluetunLive()
+            }
+        }
+
+        section("VPN WireGuard en Fire TV (viajes)")
+        item("🔒 Elegir país Proton en Fire TV…") {
             drawerScroll.visibility = View.GONE
             openProtonPickerLive()
         }
@@ -725,18 +767,6 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             item((if (active) "🔒 " else "⚡ ") + srv.fullLabel) {
                 drawerScroll.visibility = View.GONE
                 connectProtonServerLive(srv)
-            }
-        }
-        if (prefs.proxy.isNotBlank()) {
-            if (!Net.viaRaspberry) {
-                item("🌐 Volver a Raspberry (Gluetun)") {
-                    drawerScroll.visibility = View.GONE
-                    switchToGluetunLive()
-                }
-            }
-            item("🔄 Rotar túnel Gluetun (Raspberry)") {
-                drawerScroll.visibility = View.GONE
-                rotateGluetunLive()
             }
         }
         val profiles = prefs.vpnProfiles()
@@ -751,11 +781,52 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         item("✕ Cerrar menú") { toggleDrawer() }
     }
 
+    private fun openGluetunCountryPickerLive() {
+        val opts = ProtonCatalog.GLUETUN_COUNTRIES.map { (en, es) ->
+            val current = Net.lastExitCountry.contains(en, true)
+            TvDialogs.Option(
+                title = (if (current) "✓ " else "") + es,
+                subtitle = en,
+                badge = if (current) "Actual" else null,
+                selected = current,
+            ) { switchGluetunCountryLive(en, es) }
+        }
+        TvDialogs.showList(
+            this,
+            "Gluetun · Cambiar país (Raspberry Pi)",
+            subtitle = "Mantiene WireGuard a velocidad de kernel en tu Raspberry",
+            options = opts,
+            negativeLabel = "Cancelar",
+        )
+    }
+
+    private fun switchGluetunCountryLive(countryEn: String, countryEs: String) {
+        showOverlay("Cambiando país en Gluetun a $countryEs…", long = true)
+        scope.launch {
+            val st = withContext(Dispatchers.IO) {
+                val r = GluetunClient.switchCountry(prefs.proxy, prefs.gluetunControl, prefs.gluetunApiKey, countryEn)
+                if (r.controlReachable && r.vpnRunning) {
+                    Net.updateExitInfo(r)
+                    if (prefs.networkMode == NetworkMode.WIREGUARD) prefs.networkMode = NetworkMode.GLUETUN
+                    Net.prepare(app, forceCheck = true)
+                }
+                r
+            }
+            if (released || finishingFast) return@launch
+            if (st.controlReachable && st.vpnRunning) {
+                showOverlay("Gluetun conectado: ${st.summary()}", long = true)
+                reloadVideoForNewNetwork()
+            } else {
+                showOverlay(st.error ?: "No se pudo cambiar de país en Gluetun", long = true)
+            }
+        }
+    }
+
     private fun switchToGluetunLive() {
         showOverlay("Cambiando a Raspberry (Gluetun)…", long = true)
         scope.launch {
             val err = withContext(Dispatchers.IO) {
-                prefs.networkMode = NetworkMode.AUTO
+                prefs.networkMode = NetworkMode.GLUETUN
                 Net.prepare(app, forceCheck = true)
             }
             if (released || finishingFast) return@launch
@@ -766,7 +837,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     private fun openProtonPickerLive() {
         if (prefs.protonBaseConf() == null) {
-            showOverlay("Sube un fichero .conf de Proton en Ajustes para usar el selector de países", long = true)
+            showOverlay("Sube un fichero .conf de Proton en Ajustes para usar el selector local", long = true)
             return
         }
         showOverlay("Cargando países de Proton VPN…", long = true)
@@ -776,12 +847,18 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             res.onFailure { showOverlay("Error catálogo Proton: ${it.message}", long = true) }
                 .onSuccess { servers ->
                     val countries = ProtonCatalog.countries(servers)
-                    val labels = countries.map { "${it.labelEs} (${it.count})" }.toTypedArray()
-                    AlertDialog.Builder(this@PlayerActivity, Ui.DIALOG)
-                        .setTitle("Proton VPN · Elige país")
-                        .setItems(labels) { _, i -> connectFastestInCountryLive(servers, countries[i]) }
-                        .setNegativeButton("Cancelar", null)
-                        .show()
+                    val opts = countries.map { c ->
+                        TvDialogs.Option(
+                            title = c.labelEs,
+                            subtitle = "${c.count} servidores",
+                        ) { connectFastestInCountryLive(servers, c) }
+                    }
+                    TvDialogs.showList(
+                        this@PlayerActivity,
+                        "Proton WireGuard en Fire TV · Elige país",
+                        options = opts,
+                        negativeLabel = "Cancelar",
+                    )
                 }
         }
     }
@@ -827,6 +904,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         scope.launch {
             val st = withContext(Dispatchers.IO) {
                 val r = GluetunClient.restartTunnel(prefs.proxy, prefs.gluetunControl, prefs.gluetunApiKey)
+                Net.updateExitInfo(r)
                 Net.prepare(app, forceCheck = true)
                 r
             }
@@ -1186,6 +1264,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         super.onStart()
         if (pausedByLifecycle && !released && !finishingFast) {
             pausedByLifecycle = false
+            watchdog.reset()
             video?.playWhenReady = true
             applyAudioMix()
         }
@@ -1193,6 +1272,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     override fun onStop() {
         super.onStop()
+        watchdog.reset()
         if (!isFinishing && !finishingFast) {
             pausedByLifecycle = true
             video?.playWhenReady = false

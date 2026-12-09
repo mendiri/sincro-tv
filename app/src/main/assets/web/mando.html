@@ -62,36 +62,45 @@
     <div id="channels" style="display:grid;gap:6px"></div>
   </div>
 
+  <div class="card" id="gluetunCard">
+    <b>🌐 Raspberry Pi (Gluetun · recomendado)</b>
+    <div class="row">
+      <select id="gluetunCountry" style="flex:1"></select>
+      <button id="gluetunCountryBtn" class="pri">🌍 Cambiar país</button>
+    </div>
+    <div class="row">
+      <button id="useGluetunBtn">🌐 Usar Raspberry (Gluetun)</button>
+      <button id="rotBtn">🔄 Rotar servidor</button>
+    </div>
+    <div id="gluetunLiveMsg" class="hint"></div>
+  </div>
+
   <div class="card">
-    <b>🌍 Selector Proton VPN (todos los países)</b>
+    <b>🔒 VPN WireGuard en el Fire TV (viajes)</b>
     <div id="protonRecents" class="row"></div>
     <div class="row">
-      <select id="protonCountry" style="flex:1" onchange="loadProtonServers()"><option value="">Cargando países…</option></select>
-      <button id="protonFastBtn" class="pri" onclick="connectProtonFastest()">⚡ Más rápido</button>
+      <select id="protonCountry" style="flex:1"><option value="">Cargando países…</option></select>
+      <button id="protonFastBtn" class="pri">⚡ Más rápido</button>
     </div>
     <div class="row">
       <select id="protonServer" style="flex:1"><option value="">Elige servidor concreto (opcional)</option></select>
-      <button onclick="connectProtonExact()">Conectar</button>
+      <button id="protonExactBtn">Conectar</button>
     </div>
-    <div class="row">
-      <button id="useGluetunBtn" onclick="useGluetun()">🌐 Usar Raspberry (Gluetun)</button>
-      <button id="rotBtn" onclick="rotateGluetun()">🔄 Rotar Gluetun</button>
-    </div>
+    <div id="vpnBtns" class="row"></div>
     <div id="protonMsg" class="hint"></div>
   </div>
 
   <div class="card">
     <b>Estabilidad y vídeo (anti-tirones)</b>
     <div class="row" id="bufRow">
-      <button data-buf="low" onclick="cmd('buffer',{value:'low'})">Buffer 5 s</button>
-      <button data-buf="balanced" onclick="cmd('buffer',{value:'balanced'})">Buffer 12 s</button>
-      <button data-buf="high" onclick="cmd('buffer',{value:'high'})">Buffer 22 s</button>
+      <button data-buf="low">Buffer 5 s</button>
+      <button data-buf="balanced">Buffer 12 s</button>
+      <button data-buf="high">Buffer 22 s</button>
     </div>
     <div class="row">
-      <button id="afrBtn" onclick="cmd('toggleAfr')">Auto Frame Rate</button>
-      <button id="statsBtn" onclick="cmd('toggleStats')">Stats en TV</button>
+      <button id="afrBtn">Auto Frame Rate</button>
+      <button id="statsBtn">Stats en TV</button>
     </div>
-    <div id="vpnBtns" class="row"></div>
     <div id="netMsg" class="hint"></div>
     <div id="statsBox" class="stats" style="display:none"></div>
   </div>
@@ -99,8 +108,42 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = v => Number(v || 0).toFixed(1).replace('.', ',');
+
+// Listeners delegados seguros (sin onclick inline con JSON.stringify)
+$('audioTracks').addEventListener('click', e => {
+  const b = e.target.closest('button[data-id]');
+  if (b) cmd('audioTrack', {id: b.dataset.id});
+});
+$('presets').addEventListener('click', e => {
+  const b = e.target.closest('button[data-url]');
+  if (b) cmd('radio', {name: b.dataset.name, url: b.dataset.url});
+});
+$('channels').addEventListener('click', e => {
+  const b = e.target.closest('button[data-index]');
+  if (b) cmd('channel', {index: Number(b.dataset.index)});
+});
+$('vpnBtns').addEventListener('click', e => {
+  const b = e.target.closest('button[data-id]');
+  if (b) selectVpn(b.dataset.id);
+});
+$('protonRecents').addEventListener('click', e => {
+  const b = e.target.closest('button[data-key]');
+  if (b) connectProtonByKey(b.dataset.key);
+});
+$('bufRow').addEventListener('click', e => {
+  const b = e.target.closest('button[data-buf]');
+  if (b) cmd('buffer', {value: b.dataset.buf});
+});
+$('afrBtn').addEventListener('click', () => cmd('toggleAfr'));
+$('statsBtn').addEventListener('click', () => cmd('toggleStats'));
+$('useGluetunBtn').addEventListener('click', useGluetun);
+$('rotBtn').addEventListener('click', rotateGluetun);
+$('gluetunCountryBtn').addEventListener('click', switchGluetunCountry);
+$('protonCountry').addEventListener('change', loadProtonServers);
+$('protonFastBtn').addEventListener('click', connectProtonFastest);
+$('protonExactBtn').addEventListener('click', connectProtonExact);
 
 async function cmd(name, extra = {}) {
   try {
@@ -119,28 +162,46 @@ async function cmd(name, extra = {}) {
 
 async function rotateGluetun() {
   $('rotBtn').disabled = true;
-  $('netMsg').textContent = 'Reiniciando túnel VPN en Gluetun (tarda ~6 s)…';
+  $('gluetunLiveMsg').textContent = 'Reiniciando túnel VPN en Gluetun (tarda ~6 s)…';
   try {
     const j = await (await fetch('/api/vpn/gluetun/restart', {method: 'POST', body: '{}'})).json();
-    $('netMsg').textContent = j.ok ? ('Gluetun reconectado: ' + j.summary) : (j.error || 'No se pudo rotar Gluetun.');
+    $('gluetunLiveMsg').textContent = j.ok ? ('Gluetun reconectado: ' + j.summary) : (j.error || 'No se pudo rotar Gluetun.');
     refresh();
   } catch (e) {
-    $('netMsg').textContent = 'Error hablando con la tele.';
+    $('gluetunLiveMsg').textContent = 'Error hablando con la tele.';
   } finally {
     $('rotBtn').disabled = false;
   }
 }
 
+async function switchGluetunCountry() {
+  const country = $('gluetunCountry').value;
+  if (!country) return;
+  $('gluetunCountryBtn').disabled = true;
+  $('gluetunLiveMsg').textContent = 'Cambiando país en Gluetun a ' + country + ' (~8 s)…';
+  try {
+    const j = await (await fetch('/api/vpn/gluetun/country', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({country})
+    })).json();
+    $('gluetunLiveMsg').textContent = j.ok ? ('Gluetun conectado: ' + j.summary) : (j.error || 'No se pudo cambiar país.');
+    refresh();
+  } catch (e) {
+    $('gluetunLiveMsg').textContent = 'Error hablando con la tele.';
+  } finally {
+    $('gluetunCountryBtn').disabled = false;
+  }
+}
+
 async function selectVpn(id) {
-  $('netMsg').textContent = 'Cambiando perfil WireGuard…';
+  $('protonMsg').textContent = 'Cambiando perfil WireGuard…';
   try {
     const j = await (await fetch('/api/vpn/profiles/select', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
     })).json();
-    $('netMsg').textContent = j.ok ? ('Conectado a ' + j.name) : ('Error: ' + j.error);
+    $('protonMsg').textContent = j.ok ? ('Conectado a ' + j.name) : ('Error: ' + j.error);
     refresh();
   } catch (e) {
-    $('netMsg').textContent = 'Error al cambiar perfil.';
+    $('protonMsg').textContent = 'Error al cambiar perfil.';
   }
 }
 
@@ -170,7 +231,7 @@ function paint(s) {
   if (s.audioTracks && s.audioTracks.length > 0) {
     $('trCard').style.display = '';
     $('audioTracks').innerHTML = s.audioTracks.map(t =>
-      '<button class="' + (t.selected ? 'on' : '') + '" onclick="cmd(\'audioTrack\',{id:' + JSON.stringify(t.id) + '})">' + esc(t.label) + '</button>'
+      '<button class="' + (t.selected ? 'on' : '') + '" data-id="' + esc(t.id) + '">' + esc(t.label) + '</button>'
     ).join('');
   } else {
     $('trCard').style.display = 'none';
@@ -178,7 +239,7 @@ function paint(s) {
 
   if (s.presets) {
     $('presets').innerHTML = s.presets.map(p =>
-      '<button class="' + (p.url === s.radioUrl ? 'on' : '') + '" onclick="cmd(\'radio\',{name:' + JSON.stringify(p.name) + ',url:' + JSON.stringify(p.url) + '})">' + esc(p.name) + '</button>'
+      '<button class="' + (p.url === s.radioUrl ? 'on' : '') + '" data-name="' + esc(p.name) + '" data-url="' + esc(p.url) + '">' + esc(p.name) + '</button>'
     ).join('');
   }
 
@@ -186,17 +247,26 @@ function paint(s) {
     $('chCard').style.display = '';
     $('channels').innerHTML = s.channels.map(c =>
       '<div class="item"><div class="t"><b>' + (c.i === s.channelIndex ? '▶ ' : '') + esc(c.n) + '</b><small>' + esc(c.g || '') + (c.q ? ' · ' + esc(c.q) : '') + '</small></div>' +
-      (c.i === s.channelIndex ? '<span class="pill ok">Viendo</span>' : '<button class="pri" onclick="cmd(\'channel\',{index:' + c.i + '})">Poner</button>') + '</div>'
+      (c.i === s.channelIndex ? '<span class="pill ok">Viendo</span>' : '<button class="pri" data-index="' + c.i + '">Poner</button>') + '</div>'
     ).join('');
   } else {
     $('chCard').style.display = 'none';
   }
 
-  if (typeof s.hasGluetun !== 'undefined') $('rotBtn').style.display = s.hasGluetun ? '' : 'none';
+  if (typeof s.hasGluetun !== 'undefined') {
+    $('gluetunCard').style.display = s.hasGluetun ? '' : 'none';
+  }
+  if (s.gluetunCountries && !$('gluetunCountry').options.length) {
+    $('gluetunCountry').innerHTML = s.gluetunCountries.map(c =>
+      '<option value="' + esc(c.id) + '">' + esc(c.label) + '</option>'
+    ).join('');
+  }
   if (s.vpnProfiles && s.vpnProfiles.length > 0) {
     $('vpnBtns').innerHTML = s.vpnProfiles.map(v =>
-      '<button class="' + (v.active ? 'on' : '') + '" onclick="selectVpn(' + JSON.stringify(v.id) + ')">🔒 ' + esc(v.name) + '</button>'
+      '<button class="' + (v.active ? 'on' : '') + '" data-id="' + esc(v.id) + '">🔒 ' + esc(v.name) + '</button>'
     ).join('');
+  } else {
+    $('vpnBtns').innerHTML = '';
   }
 
   if (s.playing && s.stats) {
@@ -216,7 +286,7 @@ async function loadProtonCatalog() {
   try {
     const j = await (await fetch('/api/vpn/proton/countries')).json();
     if (!j.hasKey) {
-      $('protonMsg').textContent = 'Sube un fichero .conf de Proton en Ajustes para habilitar los ' + (j.total || '') + ' servidores.';
+      $('protonMsg').textContent = 'Sube un fichero .conf de Proton en Ajustes para habilitar los ' + (j.total || '') + ' servidores locales.';
     }
     const sel = $('protonCountry');
     sel.innerHTML = (j.countries || []).map(c =>
@@ -233,7 +303,7 @@ function paintRecents(list) {
   $('protonRecents').innerHTML = list.map((s, i) => {
     const key = 'rec_' + i;
     protonServerMap[key] = s;
-    return '<button onclick="connectProtonByKey(\'' + key + '\')">⚡ ' + esc(s.full || s.n) + '</button>';
+    return '<button data-key="' + key + '">⚡ ' + esc(s.full || s.n) + '</button>';
   }).join('');
 }
 
@@ -286,20 +356,22 @@ async function connectProtonByKey(key) {
 }
 
 async function useGluetun() {
-  $('protonMsg').textContent = 'Cambiando a Raspberry (Gluetun)…';
+  $('gluetunLiveMsg').textContent = 'Cambiando a Raspberry (Gluetun)…';
   try {
     const j = await (await fetch('/api/vpn/gluetun/use', {method: 'POST', body: '{}'})).json();
-    $('protonMsg').textContent = j.ok ? ('Ruta activa: ' + j.route) : ('Aviso: ' + j.error);
+    $('gluetunLiveMsg').textContent = j.ok ? ('Ruta activa: ' + j.route) : ('Aviso: ' + j.error);
     refresh();
-  } catch (e) { $('protonMsg').textContent = 'Error de conexión.'; }
+  } catch (e) { $('gluetunLiveMsg').textContent = 'Error de conexión.'; }
 }
 
 async function refresh() {
+  if (document.hidden) return;
   try {
     const j = await (await fetch('/api/live/state')).json();
     paint(j);
   } catch (e) {}
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 refresh();
 loadProtonCatalog();
 setInterval(refresh, 2000);

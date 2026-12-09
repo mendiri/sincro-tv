@@ -83,7 +83,10 @@ object GluetunClient {
         return try {
             val vpnResp = fastClient.newCall(reqBuilder("$base/v1/vpn/status", apiKey).build()).execute().use { r ->
                 if (r.code == 401 || r.code == 403) {
-                    return Status(false, error = "Gluetun pide clave API (X-API-Key) para el puerto de control.")
+                    return Status(false, error = "Gluetun Control denegó acceso (HTTP ${r.code}). Configura X-API-Key o revisa que el puerto $base sea realmente Gluetun.")
+                }
+                if (r.code == 404) {
+                    return Status(false, error = "El puerto $base respondió 404 (puede estar ocupado por otro contenedor). Comprueba el puerto de Gluetun (ej. :8001).")
                 }
                 if (!r.isSuccessful) return Status(false, error = "Gluetun control respondió HTTP ${r.code}")
                 JSONObject(r.body!!.string())
@@ -109,6 +112,62 @@ object GluetunClient {
         }
     }
 
+    /** Construye el cuerpo JSON parcial para cambiar el país del túnel en Gluetun sin tocar credenciales. */
+    fun buildCountryPatchJson(country: String): JSONObject = JSONObject().put(
+        "provider",
+        JSONObject().put(
+            "server_selection",
+            JSONObject()
+                .put("countries", org.json.JSONArray().put(country.trim()))
+                .put("cities", org.json.JSONArray())
+                .put("hostnames", org.json.JSONArray())
+                .put("names", org.json.JSONArray()),
+        ),
+    )
+
+    /**
+     * Cambia el país activo directamente en Gluetun (Raspberry Pi) vía PUT /v1/vpn/settings
+     * manteniendo WireGuard a velocidad de kernel en la Raspberry. Bloquea hasta ~12 s.
+     */
+    fun switchCountry(proxyHp: String, controlOverride: String = "", apiKey: String = "", country: String): Status {
+        val base = resolveControlBase(proxyHp, controlOverride)
+            ?: return Status(false, error = "Dirección de Raspberry no configurada")
+        if (!isControlReachable(base)) {
+            return Status(false, error = "Puerto de control ($base) no accesible.")
+        }
+        val target = country.trim()
+        if (target.isBlank()) return Status(false, error = "País no válido")
+        return try {
+            val prevIp = runCatching { status(proxyHp, controlOverride, apiKey).ip }.getOrDefault("")
+            val patchBody = buildCountryPatchJson(target).toString().toRequestBody(JSON_MT)
+            val code = fastClient.newCall(
+                reqBuilder("$base/v1/vpn/settings", apiKey).put(patchBody).build(),
+            ).execute().use { it.code }
+            if (code == 401 || code == 403) {
+                return Status(false, error = "Permiso denegado al cambiar país en Gluetun (HTTP $code). Revisa HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE o X-API-Key.")
+            }
+            if (code !in 200..299) {
+                return Status(false, error = "Gluetun no aceptó el cambio de país a $target (HTTP $code).")
+            }
+
+            // Gluetun reinicia el túnel al recibir PUT /v1/vpn/settings; esperamos nueva IP/país
+            var last = Status(true, false)
+            repeat(10) { idx ->
+                Thread.sleep(1300)
+                last = status(proxyHp, controlOverride, apiKey)
+                if (last.vpnRunning && last.ip.isNotBlank() &&
+                    (last.country.equals(target, true) || (idx >= 3 && last.ip != prevIp))
+                ) {
+                    return last
+                }
+            }
+            if (last.vpnRunning && last.ip.isNotBlank()) last
+            else restartTunnel(proxyHp, controlOverride, apiKey)
+        } catch (e: Exception) {
+            Status(false, error = "No se pudo cambiar de país en Gluetun: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
     /**
      * Reinicia el túnel VPN dentro de Gluetun (stopped -> running) para obtener un servidor fresco
      * cuando el actual va saturado o da tirones. Bloquea hasta ~10 s.
@@ -117,7 +176,7 @@ object GluetunClient {
         val base = resolveControlBase(proxyHp, controlOverride)
             ?: return Status(false, error = "Dirección de Raspberry no configurada")
         if (!isControlReachable(base)) {
-            return Status(false, error = "Puerto de control ($base) no accesible. Publica el puerto 8000 en gluetun.")
+            return Status(false, error = "Puerto de control ($base) no accesible. Publica el puerto de control en gluetun (ej. 8001:8000).")
         }
         return try {
             fun putStatus(st: String): Int =
@@ -129,7 +188,10 @@ object GluetunClient {
 
             val stopCode = putStatus("stopped")
             if (stopCode == 401 || stopCode == 403) {
-                return Status(false, error = "Permiso denegado en Gluetun Control (configura X-API-Key o auth/config.toml).")
+                return Status(false, error = "Permiso denegado en Gluetun Control (configura X-API-Key o HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE).")
+            }
+            if (stopCode == 404) {
+                return Status(false, error = "El puerto $base devolvió 404: revisa que apunte a Gluetun y no a otro contenedor.")
             }
             Thread.sleep(1500)
             putStatus("running")

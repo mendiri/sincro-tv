@@ -32,6 +32,14 @@ class DelayAudioProcessor(
     private var prevDelayBytes = -1L
     private var lastStopRealtimeMs = 0L
 
+    // Buffers reutilizables en el hilo de audio (0 asignaciones por paquete en régimen estacionario)
+    private var inScratch = ByteArray(0)
+    private var outScratch = ByteArray(0)
+    private var fadeScratch = ByteArray(0)
+
+    private fun ensureScratch(cur: ByteArray, need: Int): ByteArray =
+        if (cur.size >= need) cur else ByteArray(need)
+
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
@@ -147,16 +155,16 @@ class DelayAudioProcessor(
             return
         }
 
-        // Copiar entrada al ring buffer directo
-        val tmpIn = ByteArray(n)
-        inputBuffer.get(tmpIn)
+        // Copiar entrada al ring buffer directo usando buffer reutilizable
+        inScratch = ensureScratch(inScratch, n)
+        inputBuffer.get(inScratch, 0, n)
         var w = (writePos % size).toInt()
         var inOff = 0
         var left = n
         while (left > 0) {
             val k = minOf(left, size - w)
             buf.position(w)
-            buf.put(tmpIn, inOff, k)
+            buf.put(inScratch, inOff, k)
             w = (w + k) % size
             inOff += k
             left -= k
@@ -167,18 +175,18 @@ class DelayAudioProcessor(
         d -= d % frame
         d = d.coerceIn(0L, (size - n).toLong())
 
-        val outBytes = ByteArray(n)
-        readAt(buf, writePos - n - d, outBytes, n)
+        outScratch = ensureScratch(outScratch, n)
+        readAt(buf, writePos - n - d, outScratch, n)
 
         // Crossfade lineal corto (~10 ms) cuando cambia el retardo para eliminar chasquidos en streams reales
         val oldD = prevDelayBytes
         if (enableCrossfade && sampleRate >= 8000 && oldD >= 0 && abs(d - oldD) >= frame) {
             val fadeFrames = minOf((sampleRate / 100).coerceAtLeast(16), n / frame)
             val fadeBytes = fadeFrames * frame
-            val oldBytes = ByteArray(fadeBytes)
-            readAt(buf, writePos - n - oldD, oldBytes, fadeBytes)
-            val newBb = ByteBuffer.wrap(outBytes).order(ByteOrder.nativeOrder())
-            val oldBb = ByteBuffer.wrap(oldBytes).order(ByteOrder.nativeOrder())
+            fadeScratch = ensureScratch(fadeScratch, fadeBytes)
+            readAt(buf, writePos - n - oldD, fadeScratch, fadeBytes)
+            val newBb = ByteBuffer.wrap(outScratch, 0, fadeBytes).order(ByteOrder.nativeOrder())
+            val oldBb = ByteBuffer.wrap(fadeScratch, 0, fadeBytes).order(ByteOrder.nativeOrder())
             for (f in 0 until fadeFrames) {
                 val alpha = f.toFloat() / fadeFrames
                 val inv = 1f - alpha
@@ -194,7 +202,7 @@ class DelayAudioProcessor(
         prevDelayBytes = d
 
         val out = replaceOutputBuffer(n)
-        out.put(outBytes)
+        out.put(outScratch, 0, n)
         out.flip()
     }
 

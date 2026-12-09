@@ -133,6 +133,10 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 snap.put("exitCountry", Net.lastExitCountry)
                 snap.put("exitIp", Net.lastExitIp)
                 snap.put("hasGluetun", p.proxy.isNotBlank())
+                snap.put(
+                    "gluetunCountries",
+                    JSONArray(ProtonCatalog.GLUETUN_COUNTRIES.map { (id, lbl) -> JSONObject().put("id", id).put("label", lbl) }),
+                )
                 snap.put("presets", JSONArray(RadioPreset.BUILTIN.map { JSONObject().put("id", it.id).put("name", it.name).put("url", it.url) }))
                 snap.put(
                     "vpnProfiles",
@@ -145,6 +149,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             // ---------- VPN y Gluetun ----------
             "/api/vpn/gluetun/status" -> {
                 val st = GluetunClient.status(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                Net.updateExitInfo(st)
                 val proxyMsg = if (p.proxy.isNotBlank()) Net.testProxy(p.proxy) else "No configurado"
                 json(
                     JSONObject()
@@ -160,8 +165,27 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             }
             "/api/vpn/gluetun/restart" -> {
                 val st = GluetunClient.restartTunnel(p.proxy, p.gluetunControl, p.gluetunApiKey)
+                Net.updateExitInfo(st)
                 Net.prepare(app, forceCheck = true)
                 PlayerStateBus.controller?.reloadVideoForNewNetwork()
+                app.notifyConfigChanged()
+                json(
+                    JSONObject()
+                        .put("ok", st.controlReachable && st.vpnRunning)
+                        .put("summary", st.summary())
+                        .put("error", st.error ?: ""),
+                )
+            }
+            "/api/vpn/gluetun/country" -> {
+                val country = JSONObject(body).optString("country").trim()
+                val st = GluetunClient.switchCountry(p.proxy, p.gluetunControl, p.gluetunApiKey, country)
+                if (st.controlReachable && st.vpnRunning) {
+                    Net.updateExitInfo(st)
+                    if (p.networkMode == NetworkMode.WIREGUARD) p.networkMode = NetworkMode.GLUETUN
+                    Net.prepare(app, forceCheck = true)
+                    PlayerStateBus.controller?.reloadVideoForNewNetwork()
+                    app.notifyConfigChanged()
+                }
                 json(
                     JSONObject()
                         .put("ok", st.controlReachable && st.vpnRunning)
@@ -170,7 +194,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 )
             }
             "/api/vpn/gluetun/use" -> {
-                p.networkMode = NetworkMode.AUTO
+                p.networkMode = NetworkMode.GLUETUN
                 val err = Net.prepare(app, forceCheck = true)
                 PlayerStateBus.controller?.reloadVideoForNewNetwork()
                 app.notifyConfigChanged()
@@ -402,6 +426,10 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             .put("proxy", p.proxy)
             .put("gluetunControl", p.gluetunControl)
             .put("hasGluetunApiKey", p.gluetunApiKey.isNotBlank())
+            .put(
+                "gluetunCountries",
+                JSONArray(ProtonCatalog.GLUETUN_COUNTRIES.map { (id, lbl) -> JSONObject().put("id", id).put("label", lbl) }),
+            )
             .put("routeLabel", Net.activeRouteLabel(app))
             .put("vpnReport", VpnController.keyReport(p.wg).joinToString(" "))
             .put("vpnProfiles", buildProfilesJson().getJSONArray("profiles"))
@@ -460,7 +488,12 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
         if (o.has("networkMode")) p.networkMode = NetworkMode.fromId(o.optString("networkMode"))
         if (o.has("proxy")) p.proxy = o.optString("proxy").trim()
         if (o.has("gluetunControl")) p.gluetunControl = o.optString("gluetunControl").trim()
-        o.optString("gluetunApiKey").trim().takeIf { it.isNotEmpty() }?.let { p.gluetunApiKey = it }
+        if (o.optBoolean("clearGluetunApiKey", false)) {
+            p.gluetunApiKey = ""
+            notes += "Clave API de Gluetun eliminada."
+        } else {
+            o.optString("gluetunApiKey").trim().takeIf { it.isNotEmpty() }?.let { p.gluetunApiKey = it }
+        }
 
         if (o.has("bufferProfile")) p.bufferProfile = BufferProfile.fromId(o.optString("bufferProfile"))
         if (o.has("autoFrameRate")) p.autoFrameRate = o.optBoolean("autoFrameRate", true)

@@ -75,9 +75,22 @@ object Schedule {
             if (!it.isSuccessful) throw IOException("La guía de partidos respondió con error ${it.code}")
             it.body!!.string()
         }
-        val all = parse(html)
+        val all = convertFromMadrid(parse(html), Clock.localZone())
         if (all.isEmpty()) throw IOException("No he podido leer la guía de partidos (puede que la web haya cambiado)")
-        return upcoming(all, Clock.madrid())
+        return upcoming(all, Clock.local())
+    }
+
+    /** Convierte partidos en hora de Europe/Madrid a la zona horaria [targetZone] del dispositivo. */
+    fun convertFromMadrid(list: List<Match>, targetZone: java.util.TimeZone): List<Match> {
+        val madrid = java.util.TimeZone.getTimeZone("Europe/Madrid")
+        if (targetZone.id == madrid.id) return list
+        val inFmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US).apply { timeZone = madrid }
+        val outDate = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = targetZone }
+        val outTime = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = targetZone }
+        return list.map { m ->
+            val parsed = runCatching { inFmt.parse("${m.date} ${m.time}") }.getOrNull() ?: return@map m
+            m.copy(date = outDate.format(parsed), time = outTime.format(parsed))
+        }
     }
 
     fun parse(html: String): List<Match> {

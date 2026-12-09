@@ -53,6 +53,17 @@ object LiveGuide {
     val ALL_COUNTRIES = COUNTRIES.joinToString(",") { it.first }
     private val MADRID = TimeZone.getTimeZone("Europe/Madrid")
 
+    /** Cookies obligatorias que sport-tv-guide.live no debe sobrescribir (evita volver a Europe/London con user_time_zone_id=0). */
+    fun buildPinnedCookies(countries: List<String>, tz: TimeZone = Clock.localZone()): Map<String, String> {
+        val tzId = tz.id.takeIf { it.isNotBlank() && it != "GMT" && it != "UTC" } ?: "Europe/Madrid"
+        return linkedMapOf(
+            "mycountries" to java.net.URLEncoder.encode(countries.joinToString(","), "UTF-8"),
+            "user_time_zone" to java.net.URLEncoder.encode(tzId, "UTF-8"),
+            "user_time_zone_id" to "1",
+            "time_format_12" to "0",
+        )
+    }
+
     private class Jar : CookieJar {
         val cookies = LinkedHashMap<String, Cookie>()
         val pinned = HashSet<String>()
@@ -77,15 +88,16 @@ object LiveGuide {
                 Http.client.newCall(Request.Builder().url(BASE).head().header("User-Agent", Http.WEB_UA).build()).execute().close()
             }
         }
-        val now = Clock.madrid()
-        val iso = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = MADRID }
-        val es = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = MADRID }
+        val tz = Clock.localZone()
+        val now = Clock.local()
+        val iso = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }
+        val es = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = tz }
         val tomorrow = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
         val pages = Executors.newFixedThreadPool(6)
         val days = Executors.newFixedThreadPool(2)
         try {
-            val today = days.submit<List<Match>> { day(want, es.format(now.time), null, pages) }
-            val next = days.submit<List<Match>> { day(want, es.format(tomorrow.time), iso.format(tomorrow.time), pages) }
+            val today = days.submit<List<Match>> { day(want, es.format(now.time), null, tz, pages) }
+            val next = days.submit<List<Match>> { day(want, es.format(tomorrow.time), iso.format(tomorrow.time), tz, pages) }
             val out = today.get() + runCatching { next.get() }.getOrDefault(emptyList())
             if (out.isEmpty()) throw IOException("No he podido leer la programación de Live Guide (puede que la web haya cambiado)")
             return Schedule.upcoming(out, now)
@@ -101,15 +113,16 @@ object LiveGuide {
         countries: List<String>,
         date: String,
         isoDate: String?,
+        tz: TimeZone,
         pool: java.util.concurrent.ExecutorService,
     ): List<Match> {
         val jar = Jar()
         val host = "sport-tv-guide.live"
         fun ck(n: String, v: String) = Cookie.Builder().domain(host).path("/").name(n).value(v).build()
-        jar.cookies["mycountries"] = ck("mycountries", java.net.URLEncoder.encode(countries.joinToString(","), "UTF-8"))
-        jar.cookies["user_time_zone"] = ck("user_time_zone", "Europe%2FMadrid")
-        jar.cookies["time_format_12"] = ck("time_format_12", "0")
-        jar.pinned += listOf("mycountries", "user_time_zone", "time_format_12")
+        for ((k, v) in buildPinnedCookies(countries, tz)) {
+            jar.cookies[k] = ck(k, v)
+            jar.pinned += k
+        }
         val client = Http.client.newBuilder().cookieJar(jar).build()
 
         fun get(path: String): String = client.newCall(
@@ -242,6 +255,24 @@ object LiveGuide {
 
     fun parse(html: String, date: String): List<Match> = parseKeyed(html, date).map { it.second }
 
+    private fun splitEventTitle(event: String): Pair<List<String>, Boolean> {
+        val atMatch = Regex("^(.+?) at (.+)$").find(event)
+        val vsMatch = Regex("^(.+?) (?:vs\\.?|v) (.+)$", RegexOption.IGNORE_CASE).find(event)
+        val english = !event.contains(" - ") && (atMatch != null || vsMatch != null)
+        val parts = when {
+            event.contains(" - ") -> event.split(" - ", limit = 2)
+            atMatch != null -> listOf(atMatch.groupValues[2], atMatch.groupValues[1])
+            vsMatch != null -> listOf(vsMatch.groupValues[1], vsMatch.groupValues[2])
+            else -> listOf(event)
+        }
+        return parts to english
+    }
+
+    private fun isoToEsDate(iso: String): String? {
+        val m = Regex("^(\\d{4})-(\\d{2})-(\\d{2})").find(iso.trim()) ?: return null
+        return "${m.groupValues[3]}/${m.groupValues[2]}/${m.groupValues[1]}"
+    }
+
     private fun parseKeyed(html: String, date: String): List<Pair<String, Match>> {
         val doc = Jsoup.parse(html)
         val out = ArrayList<Pair<String, Match>>()
@@ -257,16 +288,7 @@ object LiveGuide {
                 val src = img.attr("data-src").ifBlank { img.attr("src") }
                 img.attr("title").replace("[]", "").trim() to (Regex("-(\\d+)\\.png").find(src)?.groupValues?.get(1) ?: "")
             }.filter { it.first.isNotBlank() }.distinctBy { refOf(it.first, it.second) }
-            val channels = stations.map { it.first }
-            val atMatch = Regex("^(.+?) at (.+)$").find(event)
-            val vsMatch = Regex("^(.+?) (?:vs\\.?|v) (.+)$", RegexOption.IGNORE_CASE).find(event)
-            val english = !event.contains(" - ") && (atMatch != null || vsMatch != null)
-            val parts = when {
-                event.contains(" - ") -> event.split(" - ", limit = 2)
-                atMatch != null -> listOf(atMatch.groupValues[2], atMatch.groupValues[1])
-                vsMatch != null -> listOf(vsMatch.groupValues[1], vsMatch.groupValues[2])
-                else -> listOf(event)
-            }
+            val (parts, english) = splitEventTitle(event)
             val key = a.attr("href").ifBlank { a.attr("data-id") } + "|" + time + "|" + event + (if (english) ENGLISH_MARK else "")
             out += key to Match(
                 date,
@@ -274,7 +296,46 @@ object LiveGuide {
                 league,
                 parts[0].trim(),
                 parts.getOrNull(1)?.trim().orEmpty(),
-                channels,
+                stations.map { it.first },
+                normalizeSportName(sport),
+                stations.map { it.second },
+            )
+        }
+        // Nuevo formato de portada (/es): tarjetas .stg-match dentro de section.stg-schedule-group
+        for (card in doc.select("div.stg-match")) {
+            val timeEl = card.selectFirst(".stg-match-time time")
+            val dtAttr = timeEl?.attr("datetime").orEmpty()
+            val time = to24h(timeEl?.text().orEmpty().ifBlank { card.selectFirst(".stg-match-time")?.text().orEmpty() })
+                ?: Regex("T(\\d{2}:\\d{2})").find(dtAttr)?.groupValues?.get(1)
+                ?: continue
+            val matchDate = isoToEsDate(dtAttr)
+                ?: card.parents().firstOrNull { it.hasClass("stg-schedule-group") }?.attr("data-day")?.let { isoToEsDate(it) }
+                ?: date
+            val link = card.selectFirst("a.stg-match-event-link")
+            val event = link?.text()?.trim().orEmpty().ifBlank { card.selectFirst(".stg-match-title-row")?.text()?.trim().orEmpty() }
+            if (event.isBlank()) continue
+            val sport = card.selectFirst(".stg-match-sport")?.text()?.trim().orEmpty()
+            val league = card.selectFirst(".stg-match-competition")?.text()?.trim().orEmpty()
+                .ifBlank { card.attr("data-league").trim() }
+            val stations = card.select(".stg-match-stations .stg-station").mapNotNull { st ->
+                val rawTitle = st.attr("title").ifBlank { st.selectFirst("img")?.attr("alt").orEmpty() }
+                val cleanName = rawTitle.substringBefore("·").replace("[]", "").trim()
+                if (cleanName.isBlank()) return@mapNotNull null
+                val src = st.selectFirst("source")?.attr("srcset").orEmpty()
+                    .ifBlank { st.selectFirst("img")?.attr("src").orEmpty() }
+                val id = Regex("-(\\d+)\\.png").find(src)?.groupValues?.get(1) ?: ""
+                cleanName to id
+            }.distinctBy { refOf(it.first, it.second) }
+            val (parts, english) = splitEventTitle(event)
+            val href = link?.attr("href").orEmpty().ifBlank { "/stg" }
+            val key = "$href|$time|$event" + (if (english) ENGLISH_MARK else "")
+            out += key to Match(
+                matchDate,
+                time,
+                league,
+                parts[0].trim(),
+                parts.getOrNull(1)?.trim().orEmpty(),
+                stations.map { it.first },
                 normalizeSportName(sport),
                 stations.map { it.second },
             )

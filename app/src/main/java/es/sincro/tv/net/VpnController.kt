@@ -95,8 +95,24 @@ class VpnController(private val ctx: Context) {
             }
         }
 
+        const val DEFAULT_MTU = 1280
+
+        /**
+         * Garantiza MTU = 1280 en [Interface] si el fichero .conf no especifica uno,
+         * evitando fragmentación y congelamientos de vídeo IPTV en conexiones de fibra/PPPoE.
+         */
+        fun ensureMtu(text: String, defaultMtu: Int = DEFAULT_MTU): String {
+            if (Regex("(?im)^\\s*MTU\\s*=\\s*\\d+").containsMatchIn(text)) return text
+            val lines = text.lines().toMutableList()
+            val idx = lines.indexOfFirst { it.trim().equals("[Interface]", ignoreCase = true) }
+            if (idx >= 0) {
+                lines.add(idx + 1, "MTU = $defaultMtu")
+            }
+            return lines.joinToString("\n")
+        }
+
         fun buildConfig(text: String): Config =
-            Config.parse(ByteArrayInputStream(fixAllowedIps(sanitize(text)).toByteArray()))
+            Config.parse(ByteArrayInputStream(ensureMtu(fixAllowedIps(sanitize(text))).toByteArray()))
 
         fun extractEndpointHost(text: String): String? {
             val m = Regex("(?im)^\\s*Endpoint\\s*=\\s*\\[?([^\\]:\\s]+)\\]?:\\d+").find(sanitize(text))

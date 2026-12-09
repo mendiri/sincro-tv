@@ -121,12 +121,16 @@ object Net {
         }
     }
 
-    private fun refreshExitInfoQuietly(proxyHp: String, controlOverride: String, apiKey: String) {
-        val st = GluetunClient.status(proxyHp, controlOverride, apiKey)
+    /** Actualiza el país/IP mostrados en cabecera tras rotar o cambiar país en Gluetun. */
+    fun updateExitInfo(st: GluetunClient.Status) {
         if (st.controlReachable && st.vpnRunning) {
             lastExitCountry = listOf(st.country, st.city).filter { it.isNotBlank() }.joinToString(" · ")
             lastExitIp = st.ip
         }
+    }
+
+    private fun refreshExitInfoQuietly(proxyHp: String, controlOverride: String, apiKey: String) {
+        updateExitInfo(GluetunClient.status(proxyHp, controlOverride, apiKey))
     }
 
     /** Cliente OkHttp para descargas de lista IPTV (M3U / API Xtream grandes). */
@@ -142,12 +146,14 @@ object Net {
 
     /**
      * Cliente OkHttp optimizado específicamente para streaming continuo (ExoPlayer):
+     * fuerza HTTP/1.1 (más estable sobre proxies HTTP como Gluetun :8888 y servidores IPTV),
      * pool independiente, conexión rápida y lectura estable para evitar cortes y failover rápido.
      */
     fun iptvStreamClient(): OkHttpClient = streamClient ?: run {
         val proxy = currentProxy()
         OkHttpClient.Builder()
             .proxy(proxy)
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
             .connectTimeout(7, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
