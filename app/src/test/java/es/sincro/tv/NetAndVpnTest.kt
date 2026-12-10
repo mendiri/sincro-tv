@@ -3,16 +3,21 @@ package es.sincro.tv
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
+import es.sincro.tv.net.SyncClient
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.StreamWatchdog
 import es.sincro.tv.player.VideoConfig
 import es.sincro.tv.ui.QrCode
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import es.sincro.tv.web.SetupServer
+import fi.iki.elonen.NanoHTTPD
 import java.io.File
 
 class NetAndVpnTest {
@@ -154,6 +159,73 @@ class NetAndVpnTest {
         for (name in files) {
             val content = File(webDir, name).readText()
             assertFalse("$name no debe usar JSON.stringify dentro de onclick=\"...\"", brokenPattern.containsMatchIn(content))
+        }
+    }
+
+    @Test
+    fun syncClientNormalizaUrlsYHuellaEstable() {
+        assertEquals("http://192.168.0.12:8085", SyncClient.normalizeBaseUrl("192.168.0.12"))
+        assertEquals("http://192.168.0.12:8085", SyncClient.normalizeBaseUrl("192.168.0.12:8085/"))
+        assertEquals("http://192.168.0.12:8085", SyncClient.normalizeBaseUrl("http://192.168.0.12:8085/config"))
+        assertEquals("https://sync.casa.lan:9000", SyncClient.normalizeBaseUrl("https://sync.casa.lan:9000/health"))
+        assertNull(SyncClient.normalizeBaseUrl("   "))
+
+        val a = JSONObject(
+            """{"app":"sincro-tv","version":"3.1.0","ajustes":{"proxy":"192.168.0.12:8888","delay":30.0,"syncUrl":"http://192.168.0.12:8085"},"asignaciones":{"#1":[]}}""",
+        )
+        val b = JSONObject(
+            """{"asignaciones":{"#1":[]},"ajustes":{"delay":30.0,"syncUrl":"192.168.0.12:8085","proxy":"192.168.0.12:8888"},"version":"3.2.0","app":"sincro-tv"}""",
+        )
+        val c = JSONObject(
+            """{"app":"sincro-tv","version":"3.1.0","ajustes":{"proxy":"192.168.0.12:8888","delay":32.5},"asignaciones":{"#1":[]}}""",
+        )
+        assertEquals(SyncClient.buildFingerprint(a), SyncClient.buildFingerprint(b))
+        assertNotEquals(SyncClient.buildFingerprint(a), SyncClient.buildFingerprint(c))
+    }
+
+    @Test
+    fun syncClientPushYFetchContraServidorHttpLocal() {
+        var storedPayload: JSONObject? = null
+        var rev = 0L
+        var lastToken = ""
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                lastToken = session.headers["x-sync-token"] ?: ""
+                val resp = if (session.method == Method.PUT) {
+                    val body = JSONObject(SetupServer.readBodySafe(session))
+                    storedPayload = body.getJSONObject("payload")
+                    rev++
+                    JSONObject().put("ok", true).put("hasConfig", true).put("revision", rev).put("device", body.optString("device"))
+                } else {
+                    JSONObject()
+                        .put("ok", true)
+                        .put("hasConfig", storedPayload != null)
+                        .put("revision", rev)
+                        .put("payload", storedPayload ?: JSONObject.NULL)
+                }
+                return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", resp.toString())
+            }
+        }
+        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+        try {
+            val base = "http://127.0.0.1:${server.listeningPort}"
+            val empty = SyncClient.fetch(base, "sec123")
+            assertTrue(empty.ok)
+            assertFalse(empty.hasConfig)
+            assertEquals("sec123", lastToken)
+
+            val payload = JSONObject().put("app", "sincro-tv").put("ajustes", JSONObject().put("proxy", "192.168.0.12:8888"))
+            val pushed = SyncClient.push(base, "sec123", payload, "FireTV-1")
+            assertTrue(pushed.ok)
+            assertEquals(1L, pushed.revision)
+
+            val fetched = SyncClient.fetch(base, "sec123")
+            assertTrue(fetched.ok)
+            assertTrue(fetched.hasConfig)
+            assertEquals(1L, fetched.revision)
+            assertEquals("192.168.0.12:8888", fetched.payload?.getJSONObject("ajustes")?.getString("proxy"))
+        } finally {
+            server.stop()
         }
     }
 }

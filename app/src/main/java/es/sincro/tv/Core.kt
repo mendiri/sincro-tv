@@ -211,6 +211,9 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     /** Mostrar estadísticas técnicas en el reproductor. */
     var showStats: Boolean get() = sp.getBoolean("showStats", false); set(v) = sp.edit().putBoolean("showStats", v).apply()
 
+    /** Decodificador de vídeo por software (ajuste local por dispositivo, útil para Fire TV Stick 4K 1ª gen / AFTMM). */
+    var softwareVideoDecoder: Boolean get() = sp.getBoolean("softwareVideoDecoder", false); set(v) = sp.edit().putBoolean("softwareVideoDecoder", v).apply()
+
     /** Formato preferido recordado por el reproductor ("ts" o "m3u8"). */
     var preferredStreamExt: String get() = str("preferredStreamExt", ""); set(v) = put("preferredStreamExt", v)
 
@@ -218,6 +221,14 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     var activeVpnProfileId: String get() = str("activeVpnProfileId", ""); set(v) = put("activeVpnProfileId", v)
     /** Etiqueta legible del servidor WireGuard activo (ej. "Francia · FR#184 · Marseille"). */
     var activeProtonLabel: String get() = str("activeProtonLabel", ""); set(v) = put("activeProtonLabel", v)
+
+    /** Sincronización centralizada con el servidor `sincro-sync` en la Raspberry Pi (ej. "http://192.168.0.12:8085"). */
+    var syncUrl: String get() = str("syncUrl", ""); set(v) = put("syncUrl", v)
+    var syncToken: String get() = str("syncToken", ""); set(v) = put("syncToken", v)
+    var syncRevision: Long get() = sp.getLong("syncRevision", 0L); set(v) = sp.edit().putLong("syncRevision", v).apply()
+    var syncLastHash: String get() = str("syncLastHash", ""); set(v) = put("syncLastHash", v)
+    var syncLastAt: Long get() = sp.getLong("syncLastAt", 0L); set(v) = sp.edit().putLong("syncLastAt", v).apply()
+    var syncLastMsg: String get() = str("syncLastMsg", ""); set(v) = put("syncLastMsg", v)
 
     /** Últimos servidores Proton elegidos desde el catálogo (hasta 6), para acceso rápido en 1 clic. */
     fun recentProtonServers(): List<es.sincro.tv.net.ProtonCatalog.Server> {
@@ -409,6 +420,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
             c.put("m3u", m3u)
             c.put("wg", wg)
             c.put("gluetunApiKey", gluetunApiKey)
+            c.put("syncToken", syncToken)
             val profilesArr = JSONArray()
             vpnProfiles().forEach { profilesArr.put(it.toJson()) }
             c.put("vpnProfiles", profilesArr)
@@ -435,6 +447,9 @@ class Prefs(ctx: Context, private val db: SincroDb) {
             .put("bufferProfile", bufferProfile.id)
             .put("autoFrameRate", autoFrameRate)
             .put("showStats", showStats)
+            .put("preferredStreamExt", preferredStreamExt)
+            .put("activeProtonLabel", activeProtonLabel)
+            .put("syncUrl", syncUrl)
         return JSONObject()
             .put("app", "sincro-tv")
             .put("formato", 2)
@@ -492,6 +507,10 @@ class Prefs(ctx: Context, private val db: SincroDb) {
         if (has("bufferProfile")) bufferProfile = BufferProfile.fromId(c.optString("bufferProfile"))
         if (has("autoFrameRate")) autoFrameRate = c.optBoolean("autoFrameRate", true)
         if (has("showStats")) showStats = c.optBoolean("showStats", false)
+        if (has("preferredStreamExt")) preferredStreamExt = c.optString("preferredStreamExt")
+        if (has("activeProtonLabel")) activeProtonLabel = c.optString("activeProtonLabel")
+        if (has("syncUrl") && c.optString("syncUrl").isNotBlank()) syncUrl = c.optString("syncUrl")
+        if (has("syncToken") && c.optString("syncToken").isNotBlank()) syncToken = c.optString("syncToken")
 
         o.optJSONObject("asignaciones")?.let { asg ->
             val bulk = LinkedHashMap<String, List<Channel>>()

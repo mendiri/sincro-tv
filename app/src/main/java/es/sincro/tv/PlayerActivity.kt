@@ -122,6 +122,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private var pausedByLifecycle = false
     private var afrApplied = false
     private var quickBarActive = false
+    private var forceSoftwareVideo = false
 
     // Doble toque en ⏪ / ⏩: 1 toque = ±0,5 s; 2 toques rápidos (<420 ms) = ±5,0 s exactos (+4,5 s extra)
     private var lastSeekKeyCode = 0
@@ -142,6 +143,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         app.playlist.trimMemory()
+        forceSoftwareVideo = prefs.softwareVideoDecoder
 
         title = intent.getStringExtra("title").orEmpty()
         val urls = intent.getStringArrayListExtra("urls").orEmpty()
@@ -305,7 +307,16 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                     renderedFrames = rendered,
                 )
                 if (frozenReason != null) {
-                    fail(frozenReason)
+                    val bufSec = ((v.bufferedPosition - v.currentPosition).coerceAtLeast(0L) / 1000f)
+                    if (frozenReason.contains("congelada") && bufSec >= 4.0f && !forceSoftwareVideo) {
+                        // Buffer lleno pero el decodificador hardware (ej. Fire TV 4K 1ª gen AFTMM) se quedó atascado:
+                        // reintenta automáticamente con decodificador software sin cortar la radio.
+                        forceSoftwareVideo = true
+                        showOverlay("Decodificador congelado (buffer ${fmtSec(bufSec)} s) · pasando a modo software…", long = true)
+                        startVideo()
+                    } else {
+                        fail(frozenReason)
+                    }
                 }
             }
             ui.postDelayed(this, 1000)
@@ -317,10 +328,23 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         sameUrlRecoveries = 0
         video?.release()
         audioTracks = emptyList()
-        val player = VideoConfig.buildExoPlayer(this, prefs.bufferProfile, app.playlist.userAgent)
+        val player = VideoConfig.buildExoPlayer(
+            this,
+            prefs.bufferProfile,
+            app.playlist.userAgent,
+            preferSoftwareVideo = forceSoftwareVideo,
+        )
         video = player
         playerView.player = player
         player.volume = tvVolumeForCurrentMix()
+        // En modo Solo radio desactivamos la pista de audio TV para no abrir un segundo AudioTrack
+        // (evita bloqueos por Bluetooth A2DP en Fire TV Stick 4K 1ª gen / Fire OS 6).
+        if (prefs.audioMixMode == AudioMixMode.RADIO_ONLY) {
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .build()
+        }
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -450,6 +474,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
         p.trackSelectionParameters = p.trackSelectionParameters
             .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .addOverride(TrackSelectionOverride(grp.mediaTrackGroup, listOf(tIdx)))
             .build()
@@ -532,7 +557,17 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     private fun applyAudioMix() {
         val mode = prefs.audioMixMode
-        video?.volume = tvVolumeForCurrentMix()
+        val disableTvAudio = mode == AudioMixMode.RADIO_ONLY
+        video?.let { v ->
+            v.volume = tvVolumeForCurrentMix()
+            val curDisabled = v.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)
+            if (curDisabled != disableTvAudio) {
+                v.trackSelectionParameters = v.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, disableTvAudio)
+                    .build()
+            }
+        }
         if (mode == AudioMixMode.TV_ONLY) {
             app.radio.setVolume(0f)
         } else {
@@ -737,6 +772,16 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         item((if (prefs.showStats) "✓ " else "   ") + "Estadísticas técnicas") {
             toggleStats()
             rebuildDrawer()
+        }
+        item((if (forceSoftwareVideo) "✓ " else "   ") + "Decodificador vídeo: " + if (forceSoftwareVideo) "Software (compat.)" else "Hardware (auto)") {
+            forceSoftwareVideo = !forceSoftwareVideo
+            prefs.softwareVideoDecoder = forceSoftwareVideo
+            drawerScroll.visibility = View.GONE
+            showOverlay(
+                "Decodificador vídeo: " + if (forceSoftwareVideo) "Software (compatibilidad)" else "Hardware (auto)",
+                long = true,
+            )
+            startVideo()
         }
 
         if (prefs.proxy.isNotBlank()) {
@@ -1165,6 +1210,8 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     private fun formatStatsText(): String {
         val bufSec = video?.let { ((it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) / 1000f) } ?: 0f
+        val frames = video?.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+        val decTag = if (forceSoftwareVideo) "SW" else "HW"
         val hz = VideoConfig.currentRefreshRate(this)
         val res = if (vidW > 0) "${vidW}×${vidH}" else "—"
         val fps = if (vidFps > 0f) String.format("%.1f fps", vidFps) else "—"
@@ -1172,8 +1219,8 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         val br = if (vidBitrateKbps > 0) "${vidBitrateKbps} kbps" else "—"
         return buildString {
             appendLine("$res · $fps → $hzStr  (AFR ${if (prefs.autoFrameRate) "ON" else "OFF"})")
-            appendLine("Códecs: ${vidCodec.ifBlank { "—" }} / ${audCodec.ifBlank { "—" }} (${audioTracks.size} pistas) · $br")
-            appendLine("Buffer: ${fmtSec(bufSec)} s (${prefs.bufferProfile.id}) · Radio hist: ${fmtSec(app.radio.historySeconds())} s")
+            appendLine("Códecs: ${vidCodec.ifBlank { "—" }} [$decTag] / ${audCodec.ifBlank { "—" }} (${audioTracks.size} pistas) · $br")
+            appendLine("Buffer: ${fmtSec(bufSec)} s (${prefs.bufferProfile.id}) · Frames: $frames · Radio: ${fmtSec(app.radio.historySeconds())} s")
             append("Red: ${Net.activeRouteLabel(app)}")
         }
     }
@@ -1273,6 +1320,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     override fun onStop() {
         super.onStop()
         watchdog.reset()
+        app.scheduleSyncPush()
         if (!isFinishing && !finishingFast) {
             pausedByLifecycle = true
             video?.playWhenReady = false

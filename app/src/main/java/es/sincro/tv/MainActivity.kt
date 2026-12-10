@@ -36,6 +36,7 @@ import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
+import es.sincro.tv.net.SyncClient
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.ui.QrCode
@@ -201,12 +202,12 @@ class MainActivity : Activity() {
     private fun loadAll(force: Boolean = false) {
         if (loading) return
         val p = app.prefs
-        if (p.m3u.isBlank()) {
+        if (p.m3u.isBlank() && p.syncUrl.isBlank()) {
             help.visibility = View.VISIBLE
-            help.text = "Primero hay que configurar Sincro TV 3.0.\n\n" +
+            help.text = "Primero hay que configurar Sincro TV 3.1.\n\n" +
                 "Pulsa «Ajustes · QR» arriba para escanear el código con el móvil, o abre en tu navegador:\n\n" +
                 "    ${settingsUrl()}\n\n" +
-                "Ahí configuras tu lista IPTV, el proxy de Gluetun (Raspberry) y/o tus perfiles de Proton VPN."
+                "Ahí puedes introducir tu lista IPTV o conectar la sincronización centralizada con tu Raspberry Pi."
             status.text = "Esperando configuración inicial · ${settingsUrl()}"
             adapter.submit(emptyList())
             return
@@ -214,7 +215,7 @@ class MainActivity : Activity() {
         help.visibility = View.GONE
         loading = true
 
-        if (adapter.itemCount == 0) {
+        if (adapter.itemCount == 0 && p.m3u.isNotBlank()) {
             GuideCache.load(filesDir)?.let { cached ->
                 showMatches(Schedule.upcoming(cached, Clock.local()))
             }
@@ -222,6 +223,26 @@ class MainActivity : Activity() {
 
         scope.launch {
             try {
+                // 0. Sincronización centralizada con Raspberry Pi (si está configurada):
+                //    descarga cambios más recientes antes de cargar la guía y la lista IPTV.
+                if (p.syncUrl.isNotBlank()) {
+                    status.text = "Sincronizando configuración con Raspberry…"
+                    val syncRes = withContext(Dispatchers.IO) { SyncClient.sync(app, SyncClient.Mode.AUTO) }
+                    if (syncRes.action == SyncClient.Action.PULLED) {
+                        lastMappingCount = p.mappingCount()
+                        if (::filterBtn.isInitialized) filterBtn.text = filterLabel()
+                        updateNetButtonLabel()
+                    }
+                }
+                if (p.m3u.isBlank()) {
+                    help.visibility = View.VISIBLE
+                    help.text = "Sincro TV todavía no tiene una lista IPTV.\n\n" +
+                        "Abre ${settingsUrl()} para configurarla o sincronizarla desde tu Raspberry Pi."
+                    status.text = p.syncLastMsg.ifBlank { "Esperando configuración inicial · ${settingsUrl()}" }
+                    adapter.submit(emptyList())
+                    return@launch
+                }
+
                 // 1. Descarga la guía PRIMERO (antes de levantar la VPN WireGuard interna),
                 //    así sport-tv-guide.live recibe tu IP directa y no sufre bloqueos/paginación cortada por la VPN!
                 status.text = "Actualizando la guía deportiva…"
@@ -326,6 +347,7 @@ class MainActivity : Activity() {
         parts += (if (p.guide == "futbolenlatv") "futbolenlatv.es" else "Live Guide") + guideCountStr +
             (if (p.onlyTeams) " · Lo que sigo" else "")
         guideNote?.let { parts += it }
+        if (p.syncUrl.isNotBlank() && p.syncRevision > 0L) parts += "☁️ Sync rev ${p.syncRevision}"
         if (Clock.wrong) parts += "Reloj ${Clock.describe()}: hora internet"
         matches.exceptionOrNull()?.let { parts += "Guía: " + explainError(it) }
         parts += "Móvil: ${settingsUrl()}"
@@ -382,6 +404,23 @@ class MainActivity : Activity() {
             }
         }
 
+        if (p.syncUrl.isNotBlank()) {
+            opts += TvDialogs.Option(
+                title = "☁️ Sincronizar configuración con Raspberry",
+                subtitle = p.syncLastMsg.ifBlank { p.syncUrl },
+                badge = if (p.syncRevision > 0L) "rev ${p.syncRevision}" else null,
+                badgeColor = Ui.ACCENT,
+            ) {
+                runNetworkAction("Sincronizando con Raspberry Pi…") {
+                    val r = SyncClient.sync(app, SyncClient.Mode.AUTO)
+                    if (r.action == SyncClient.Action.PULLED) {
+                        runOnUiThread { loadAll(force = false) }
+                    }
+                    r.message
+                }
+            }
+        }
+
         // Selector local WireGuard en Fire TV (viajes)
         opts += TvDialogs.Option(
             title = "🔒 Selector Proton WireGuard en Fire TV",
@@ -406,6 +445,7 @@ class MainActivity : Activity() {
                 selected = sel,
             ) {
                 p.networkMode = mode
+                app.scheduleSyncPush()
                 runNetworkAction("Aplicando ${mode.label}…") {
                     val err = Net.prepare(app, forceCheck = true)
                     err?.let { "Aviso: $it" } ?: "Ruta activa: ${Net.activeRouteLabel(app)}"

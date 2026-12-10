@@ -10,6 +10,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -18,16 +19,25 @@ import es.sincro.tv.net.Net
 import kotlin.math.abs
 
 /**
- * Motor de reproducción IPTV optimizado para Fire TV Stick 4K Max:
+ * Motor de reproducción IPTV optimizado para Fire TV Stick (4K Max y 4K 1ª gen / AFTMM):
  * - LoadControl configurable para absorber bajones de VPN/Gluetun sin tirones.
- * - Extractores MPEG-TS tolerantes a streams IPTV (non-IDR keyframes, acceso rápido).
- * - Decoder fallback activado para audio/vídeo problemáticos.
+ * - Evita FLAG_ALLOW_NON_IDR_KEYFRAMES (causa congelación tras el primer fotograma en Fire TV Stick 4K AFTMM / Fire OS 6).
+ * - Selector opcional de decodificador de vídeo por software y fallback automático si el hardware se bloquea.
  * - Auto Frame Rate (50 Hz / 60 Hz) para eliminar el judder en fútbol europeo.
  */
 @OptIn(UnstableApi::class)
 object VideoConfig {
 
-    fun buildExoPlayer(ctx: Context, profile: BufferProfile, userAgent: String): ExoPlayer {
+    /** Fire TV Stick 4K 1ª gen (AFTMM / mantis, Fire OS 6 = API 25) y dispositivos Android <= 8.0. */
+    fun isLegacyFireTv(): Boolean =
+        Build.VERSION.SDK_INT <= 26 || Build.MODEL.equals("AFTMM", ignoreCase = true)
+
+    fun buildExoPlayer(
+        ctx: Context,
+        profile: BufferProfile,
+        userAgent: String,
+        preferSoftwareVideo: Boolean = false,
+    ): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 profile.minBufferMs,
@@ -39,15 +49,32 @@ object VideoConfig {
             .setBackBuffer(5_000, true)
             .build()
 
+        // Nunca usar FLAG_ALLOW_NON_IDR_KEYFRAMES: en Fire TV Stick 4K 1ª gen (AFTMM / OMX.MTK.VIDEO.DECODER.AVC)
+        // congela la imagen tras el primer fotograma aunque el buffer siga llenándose (ExoPlayer #5243).
         val extractors = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
-            )
+            .apply {
+                if (!isLegacyFireTv()) {
+                    setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS)
+                }
+            }
+
+        val codecSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
+            val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+            if (!preferSoftwareVideo || !mimeType.startsWith("video/", ignoreCase = true)) {
+                all
+            } else {
+                all.sortedByDescending { info ->
+                    info.softwareOnly ||
+                        info.name.startsWith("OMX.google.", ignoreCase = true) ||
+                        info.name.startsWith("c2.android.", ignoreCase = true)
+                }
+            }
+        }
 
         val renderers = DefaultRenderersFactory(ctx)
             .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(codecSelector)
 
         val httpFactory = OkHttpDataSource.Factory(Net.iptvStreamClient())
             .setUserAgent(userAgent)

@@ -180,7 +180,10 @@ class ChannelPickerActivity : Activity() {
     }
 
     private fun choose(ch: Channel) {
-        site?.let { app.prefs.setMapping(it, ch) }
+        site?.let {
+            app.prefs.setMapping(it, ch)
+            app.scheduleSyncPush()
+        }
         startActivity(PlayerActivity.intent(this, ch, title ?: ch.name))
         if (site != null) finish()
     }

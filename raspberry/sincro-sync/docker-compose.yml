@@ -1,0 +1,20 @@
+# Añade este servicio a tu /home/mendiri/stacks/media/docker-compose.yml
+# (después de copiar server.py a /home/mendiri/stacks/media/sincro-sync/server.py)
+
+services:
+  sincro-sync:
+    image: python:3.12-alpine
+    container_name: sincro-sync
+    restart: unless-stopped
+    command: ["python3", "/app/server.py"]
+    environment:
+      - TZ=Europe/Madrid
+      - PORT=8085
+      - DATA_DIR=/data
+      # Opcional: descomenta si quieres pedir un token en red local
+      # - SYNC_TOKEN=tu-clave-secreta
+    ports:
+      - "8085:8085"
+    volumes:
+      - ./sincro-sync/server.py:/app/server.py:ro
+      - ./sincro-sync/data:/data

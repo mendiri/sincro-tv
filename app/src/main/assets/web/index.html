@@ -67,6 +67,25 @@
     </div>
 
     <div class="card">
+      <b>☁️ Sincronización centralizada (Raspberry Pi)</b>
+      <p class="hint">Comparte automáticamente tu lista IPTV, Gluetun, equipos, radio, retardo y canales emparejados entre todos tus Fire TV Stick usando <code>sincro-sync</code> en tu Raspberry Pi.</p>
+      <label for="syncUrl">Dirección de sincro-sync (puerto 8085)</label>
+      <div class="row">
+        <input id="syncUrl" inputmode="url" placeholder="http://192.168.0.12:8085" style="flex:1">
+        <button type="button" id="btnSyncFromProxy">Usar IP de Gluetun</button>
+      </div>
+      <label for="syncToken">Token opcional <span id="syncTokenStatus" class="ok"></span></label>
+      <input id="syncToken" placeholder="Vacío si sincro-sync no usa SYNC_TOKEN (o para conservarlo)" autocomplete="off">
+      <label id="clearSyncTokenWrap" class="chk" style="display:none"><input type="checkbox" id="clearSyncToken"> Borrar token de sincronización al guardar</label>
+      <div class="row">
+        <button type="button" class="pri" id="btnSyncAuto">🔄 Sincronizar ahora</button>
+        <button type="button" id="btnSyncPush">⬆️ Subir esta tele</button>
+        <button type="button" id="btnSyncPull">⬇️ Traer de Raspberry</button>
+      </div>
+      <div id="syncMsg" class="hint"></div>
+    </div>
+
+    <div class="card">
       <b>Perfiles WireGuard en el Fire TV (Proton VPN · viajes)</b>
       <p class="hint">Se aplica automáticamente <code>MTU = 1280</code> para evitar congelamientos. En casa es más rápido usar <b>Raspberry (Gluetun)</b>.</p>
       <div id="vpnList" style="display:grid;gap:6px"></div>
@@ -170,6 +189,16 @@ $('btnCountriesNone').addEventListener('click', () => toggleCountries(false));
 $('btnTestGluetun').addEventListener('click', testGluetun);
 $('btnRestartGluetun').addEventListener('click', restartGluetun);
 $('btnSwitchGluetunCountry').addEventListener('click', switchGluetunCountry);
+$('btnSyncFromProxy').addEventListener('click', () => {
+  const raw = ($('proxy').value || $('gluetunControl').value || '').trim().replace(/^https?:\/\//i, '').split('/')[0];
+  const host = raw.split(':')[0];
+  if (!host) { $('syncMsg').textContent = 'Rellena primero el proxy de Gluetun (ej. 192.168.0.12:8888).'; return; }
+  $('syncUrl').value = 'http://' + host + ':8085';
+  $('syncMsg').textContent = 'Dirección rellenada. Pulsa «Sincronizar ahora» para conectar.';
+});
+$('btnSyncAuto').addEventListener('click', () => runSync('auto'));
+$('btnSyncPush').addEventListener('click', () => runSync('push'));
+$('btnSyncPull').addEventListener('click', () => runSync('pull'));
 $('btnPingProfiles').addEventListener('click', pingProfiles);
 $('btnAddProfile').addEventListener('click', addProfile);
 $('btnExport').addEventListener('click', exportBackup);
@@ -197,8 +226,9 @@ function toggleCountries(on) {
 
 async function load() {
   cfg = await (await fetch('/api/config')).json();
-  $('verTitle').textContent = 'Sincro TV v' + (cfg.version || '3.0');
-  $('summary').textContent = (cfg.routeLabel || '') + ' · ' + (cfg.channelCount || 0) + ' canales · ' + (cfg.mappingCount || 0) + ' emparejados';
+  $('verTitle').textContent = 'Sincro TV v' + (cfg.version || '3.1');
+  $('summary').textContent = (cfg.routeLabel || '') + ' · ' + (cfg.channelCount || 0) + ' canales · ' + (cfg.mappingCount || 0) + ' emparejados' +
+    (cfg.syncRevision ? (' · ☁️ rev ' + cfg.syncRevision) : '');
   $('m3uOk').textContent = cfg.hasM3u ? '· guardada' : '';
   $('networkMode').value = cfg.networkMode || 'auto';
   $('proxy').value = cfg.proxy || '';
@@ -206,6 +236,14 @@ async function load() {
   $('apiKeyStatus').textContent = cfg.hasGluetunApiKey ? '· guardada' : '';
   $('clearKeyWrap').style.display = cfg.hasGluetunApiKey ? '' : 'none';
   $('clearGluetunApiKey').checked = false;
+
+  $('syncUrl').value = cfg.syncUrl || '';
+  $('syncTokenStatus').textContent = cfg.hasSyncToken ? '· guardado' : '';
+  $('clearSyncTokenWrap').style.display = cfg.hasSyncToken ? '' : 'none';
+  $('clearSyncToken').checked = false;
+  if (cfg.syncLastMsg) $('syncMsg').textContent = cfg.syncLastMsg;
+  else if (cfg.syncUrl) $('syncMsg').textContent = 'Configurado (' + cfg.syncUrl + ') · sin sincronizar todavía';
+  else $('syncMsg').textContent = 'Sin configurar (cada Fire TV guarda sus propios ajustes).';
 
   const gList = cfg.gluetunCountries || [];
   if (gList.length && !$('gluetunCountry').options.length) {
@@ -255,6 +293,36 @@ function paintProfiles(list) {
     (p.active ? '<span class="pill ok">Activo</span>' : '<button type="button" class="pri" data-action="select" data-id="' + esc(p.id) + '">Usar</button>') +
     '<button type="button" data-action="delete" data-id="' + esc(p.id) + '" aria-label="Eliminar perfil">✕</button></div>'
   ).join('');
+}
+
+async function runSync(action) {
+  const btns = [$('btnSyncAuto'), $('btnSyncPush'), $('btnSyncPull')];
+  btns.forEach(b => b.disabled = true);
+  $('syncMsg').textContent = action === 'push' ? 'Subiendo configuración a la Raspberry…'
+    : action === 'pull' ? 'Descargando configuración desde la Raspberry…'
+    : 'Sincronizando con la Raspberry…';
+  try {
+    const j = await (await fetch('/api/sync', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        action,
+        syncUrl: $('syncUrl').value.trim(),
+        syncToken: $('syncToken').value.trim(),
+        clearSyncToken: $('clearSyncToken').checked
+      })
+    })).json();
+    $('syncMsg').textContent = j.message || (j.ok ? 'Sincronizado.' : 'Error al sincronizar.');
+    if (j.ok) {
+      $('syncToken').value = '';
+      $('clearSyncToken').checked = false;
+      load();
+    }
+  } catch (e) {
+    $('syncMsg').textContent = 'Error comunicando con el Fire TV.';
+  } finally {
+    btns.forEach(b => b.disabled = false);
+  }
 }
 
 async function addProfile() {
@@ -360,6 +428,9 @@ $('f').addEventListener('submit', async e => {
     gluetunControl: $('gluetunControl').value,
     gluetunApiKey: $('gluetunApiKey').value,
     clearGluetunApiKey: $('clearGluetunApiKey').checked,
+    syncUrl: $('syncUrl').value,
+    syncToken: $('syncToken').value,
+    clearSyncToken: $('clearSyncToken').checked,
     bufferProfile: $('bufferProfile').value,
     autoFrameRate: $('autoFrameRate').checked,
     showStats: $('showStats').checked,
@@ -382,9 +453,10 @@ $('f').addEventListener('submit', async e => {
     });
     const j = await r.json();
     $('msg').textContent = j.message || j.error || 'Guardado.';
-    ['m3u','xsrv','xusr','xpwd','gluetunApiKey'].forEach(id => $(id).value = '');
+    ['m3u','xsrv','xusr','xpwd','gluetunApiKey','syncToken'].forEach(id => $(id).value = '');
     $('clearMaps').checked = false;
     $('clearGluetunApiKey').checked = false;
+    $('clearSyncToken').checked = false;
     load();
   } catch (err) {
     $('msg').textContent = 'No se ha podido guardar: ¿sigue abierta Sincro TV en la tele?';

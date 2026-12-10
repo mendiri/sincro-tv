@@ -128,6 +128,7 @@ object AutoAssign {
                     if (batch.size >= 50) { p.setMappingsBulk(batch); batch.clear() }
                 }
                 p.setMappingsBulk(batch)
+                if (assigned > 0) app.scheduleSyncPush()
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
             } finally {

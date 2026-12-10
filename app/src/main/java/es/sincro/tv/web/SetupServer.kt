@@ -17,6 +17,7 @@ import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
+import es.sincro.tv.net.SyncClient
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.PlayerStateBus
 import fi.iki.elonen.NanoHTTPD
@@ -125,6 +126,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 if (session.method == Method.POST) saveConfig(JSONObject(body))
                 else json(buildConfigJson())
             }
+            "/api/sync" -> handleSync(JSONObject(body.ifBlank { "{}" }))
 
             // ---------- Mando en directo (/mando) ----------
             "/api/live/state" -> {
@@ -333,6 +335,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 val a = o.getJSONArray("canales")
                 val list = (0 until a.length()).map { a.getJSONObject(it) }.map { Channel(it.getString("n"), it.optString("g"), it.getString("u")) }
                 p.setMappings(o.getString("s"), list)
+                app.scheduleSyncPush()
                 json(JSONObject().put("ok", true).put("k", list.size))
             }
             "/api/autoasignar" -> {
@@ -342,6 +345,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             "/api/progreso" -> json(progress())
             "/api/borrartodo" -> {
                 p.clearMappings()
+                app.scheduleSyncPush()
                 json(JSONObject().put("ok", true))
             }
             "/api/limpiar" -> {
@@ -356,11 +360,49 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                     if (keep.size != cur.size) { removed += cur.size - keep.size; touched++; fixes[st.ref] = keep }
                 }
                 for ((n, l) in fixes) p.setMappings(n, l)
+                if (removed > 0) app.scheduleSyncPush()
                 json(JSONObject().put("ok", true).put("quitados", removed).put("canales", touched))
             }
 
             else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json", """{"error":"No existe"}""")
         }
+    }
+
+    private fun handleSync(o: JSONObject): Response {
+        val p = app.prefs
+        if (o.has("syncUrl")) {
+            val raw = o.optString("syncUrl").trim()
+            val norm = SyncClient.normalizeBaseUrl(raw).orEmpty()
+            if (norm != p.syncUrl) {
+                p.syncUrl = norm
+                if (norm.isBlank()) {
+                    p.syncRevision = 0L
+                    p.syncLastHash = ""
+                    p.syncLastMsg = ""
+                }
+            }
+        }
+        if (o.optBoolean("clearSyncToken", false)) {
+            p.syncToken = ""
+        } else {
+            o.optString("syncToken").trim().takeIf { it.isNotEmpty() }?.let { p.syncToken = it }
+        }
+        val mode = when (o.optString("action").lowercase()) {
+            "pull" -> SyncClient.Mode.FORCE_PULL
+            "push" -> SyncClient.Mode.FORCE_PUSH
+            else -> SyncClient.Mode.AUTO
+        }
+        val res = SyncClient.sync(app, mode)
+        if (res.action == SyncClient.Action.PULLED) {
+            app.notifyConfigChanged(pushSync = false)
+        }
+        return json(
+            JSONObject()
+                .put("ok", res.ok)
+                .put("action", res.action.name.lowercase())
+                .put("revision", res.revision)
+                .put("message", res.message),
+        )
     }
 
     private fun handleLiveCommand(o: JSONObject): Response {
@@ -373,6 +415,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                     app.prefs.delay = (app.prefs.delay + d).coerceIn(0f, 145f)
                     app.radio.setDelay(app.prefs.delay)
                 }
+                app.scheduleSyncPush()
             }
             "delaySet" -> {
                 val v = o.optDouble("value", 30.0).toFloat()
@@ -380,11 +423,13 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                     app.prefs.delay = v.coerceIn(0f, 145f)
                     app.radio.setDelay(app.prefs.delay)
                 }
+                app.scheduleSyncPush()
             }
             "sync" -> ctrl?.syncTap()
             "audioMix" -> {
                 val m = AudioMixMode.fromId(o.optString("value"))
                 if (ctrl != null) ctrl.setAudioMix(m) else app.prefs.audioMixMode = m
+                app.scheduleSyncPush()
             }
             "channel" -> ctrl?.selectChannel(o.optInt("index", 0))
             "audioTrack" -> ctrl?.selectAudioTrack(o.optString("id"))
@@ -395,14 +440,22 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                     if (ctrl != null) ctrl.switchRadio(name, url) else {
                         app.prefs.radioName = name; app.prefs.radioUrl = url
                     }
+                    app.scheduleSyncPush()
                 }
             }
             "buffer" -> {
                 val bp = BufferProfile.fromId(o.optString("value"))
                 if (ctrl != null) ctrl.setBufferProfile(bp) else app.prefs.bufferProfile = bp
+                app.scheduleSyncPush()
             }
-            "toggleAfr" -> if (ctrl != null) ctrl.toggleAfr() else app.prefs.autoFrameRate = !app.prefs.autoFrameRate
-            "toggleStats" -> if (ctrl != null) ctrl.toggleStats() else app.prefs.showStats = !app.prefs.showStats
+            "toggleAfr" -> {
+                if (ctrl != null) ctrl.toggleAfr() else app.prefs.autoFrameRate = !app.prefs.autoFrameRate
+                app.scheduleSyncPush()
+            }
+            "toggleStats" -> {
+                if (ctrl != null) ctrl.toggleStats() else app.prefs.showStats = !app.prefs.showStats
+                app.scheduleSyncPush()
+            }
             else -> return json(JSONObject().put("ok", false).put("error", "Comando desconocido: $cmd"), Response.Status.BAD_REQUEST)
         }
         return json(JSONObject().put("ok", true).put("state", PlayerStateBus.snapshot().toJson()))
@@ -426,6 +479,11 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             .put("proxy", p.proxy)
             .put("gluetunControl", p.gluetunControl)
             .put("hasGluetunApiKey", p.gluetunApiKey.isNotBlank())
+            .put("syncUrl", p.syncUrl)
+            .put("hasSyncToken", p.syncToken.isNotBlank())
+            .put("syncRevision", p.syncRevision)
+            .put("syncLastAt", p.syncLastAt)
+            .put("syncLastMsg", p.syncLastMsg)
             .put(
                 "gluetunCountries",
                 JSONArray(ProtonCatalog.GLUETUN_COUNTRIES.map { (id, lbl) -> JSONObject().put("id", id).put("label", lbl) }),
@@ -495,6 +553,27 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             o.optString("gluetunApiKey").trim().takeIf { it.isNotEmpty() }?.let { p.gluetunApiKey = it }
         }
 
+        var syncUrlChanged = false
+        if (o.has("syncUrl")) {
+            val norm = SyncClient.normalizeBaseUrl(o.optString("syncUrl")).orEmpty()
+            if (norm != p.syncUrl) {
+                p.syncUrl = norm
+                syncUrlChanged = norm.isNotBlank()
+                if (norm.isBlank()) {
+                    p.syncRevision = 0L
+                    p.syncLastHash = ""
+                    p.syncLastMsg = ""
+                    notes += "Sincronización con Raspberry desactivada."
+                }
+            }
+        }
+        if (o.optBoolean("clearSyncToken", false)) {
+            p.syncToken = ""
+            notes += "Token de sincronización eliminado."
+        } else {
+            o.optString("syncToken").trim().takeIf { it.isNotEmpty() }?.let { p.syncToken = it }
+        }
+
         if (o.has("bufferProfile")) p.bufferProfile = BufferProfile.fromId(o.optString("bufferProfile"))
         if (o.has("autoFrameRate")) p.autoFrameRate = o.optBoolean("autoFrameRate", true)
         if (o.has("showStats")) p.showStats = o.optBoolean("showStats", false)
@@ -534,7 +613,15 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
         if (p.proxy.isNotBlank()) notes += "Raspberry: " + Net.testProxy(p.proxy)
         if (p.radioUrl.isNotBlank()) notes += "Emisora: " + testRadio(p.radioUrl)
 
-        app.notifyConfigChanged()
+        var syncedAlready = false
+        if (p.syncUrl.isNotBlank()) {
+            val syncMode = if (syncUrlChanged || p.syncRevision == 0L) SyncClient.Mode.AUTO else SyncClient.Mode.FORCE_PUSH
+            val sr = SyncClient.sync(app, syncMode)
+            notes += "Sync Raspberry: ${sr.message}"
+            syncedAlready = sr.ok
+        }
+
+        app.notifyConfigChanged(pushSync = !syncedAlready)
         return json(JSONObject().put("ok", true).put("message", (listOf("Guardado. La tele se actualiza sola.") + notes).joinToString("\n\n")))
     }
 
