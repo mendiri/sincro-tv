@@ -21,7 +21,10 @@ object GuideCache {
                     .put("a", m.away)
                     .put("s", m.sport)
                     .put("ch", JSONArray(m.channels))
-                    .put("ci", JSONArray(m.channelIds)),
+                    .put("ci", JSONArray(m.channelIds))
+                    .put("hl", m.homeLogo)
+                    .put("al", m.awayLogo)
+                    .put("ll", m.leagueLogo),
             )
         }
         try { writeAtomic(file(dir), a.toString()) } catch (_: Exception) { }
@@ -42,6 +45,9 @@ object GuideCache {
                 (0 until ch.length()).map { ch.getString(it) },
                 o.optString("s", "Fútbol"),
                 (0 until (ci?.length() ?: 0)).map { ci!!.getString(it) },
+                o.optString("hl", ""),
+                o.optString("al", ""),
+                o.optString("ll", ""),
             )
         }
     } catch (_: Exception) { null }

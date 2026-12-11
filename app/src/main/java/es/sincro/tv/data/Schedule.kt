@@ -19,6 +19,12 @@ data class Match(
     val sport: String = "Fútbol",
     /** Código de Live Guide de cada canal (mismo orden que [channels]); vacío si no se sabe. */
     val channelIds: List<String> = emptyList(),
+    /** Escudo del equipo local (URL opcional). */
+    val homeLogo: String = "",
+    /** Escudo del equipo visitante (URL opcional). */
+    val awayLogo: String = "",
+    /** Logotipo de la competición (URL opcional). */
+    val leagueLogo: String = "",
 ) {
     /** Claves de los canales ("#código" o nombre), en el orden de [channels]. */
     val refs get() = channels.mapIndexed { i, n -> refOf(n, channelIds.getOrNull(i)) }
@@ -63,6 +69,9 @@ data class Match(
 
 /** Partidos y canales sacados de futbolenlatv.es (guía de respaldo o alternativa). */
 object Schedule {
+    @Volatile private var cachedTeamLogos: Map<String, String> = emptyMap()
+    @Volatile private var cachedTeamLogosAt: Long = 0L
+
     fun formatDate(cal: Calendar): String =
         SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = cal.timeZone }.format(cal.time)
 
@@ -75,9 +84,99 @@ object Schedule {
             if (!it.isSuccessful) throw IOException("La guía de partidos respondió con error ${it.code}")
             it.body!!.string()
         }
-        val all = convertFromMadrid(parse(html), Clock.localZone())
+        val parsed = parse(html)
+        val logos = extractTeamLogos(parsed)
+        if (logos.isNotEmpty()) {
+            cachedTeamLogos = logos
+            cachedTeamLogosAt = System.currentTimeMillis()
+        }
+        val all = convertFromMadrid(parsed, Clock.localZone())
         if (all.isEmpty()) throw IOException("No he podido leer la guía de partidos (puede que la web haya cambiado)")
         return upcoming(all, Clock.local())
+    }
+
+    /** Descarga una sola vez (caché 6 h) el mapa equipo → escudo PNG 32px desde futbolenlatv.es. Nunca lanza error. */
+    fun fetchTeamLogosCached(): Map<String, String> {
+        val now = System.currentTimeMillis()
+        if (cachedTeamLogos.isNotEmpty() && now - cachedTeamLogosAt < 6 * 3600_000L) {
+            return cachedTeamLogos
+        }
+        return try {
+            val fast = Http.client.newBuilder()
+                .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder().url("https://www.futbolenlatv.es/")
+                .header("User-Agent", Http.WEB_UA)
+                .header("Accept-Language", "es-ES,es;q=0.9")
+                .build()
+            val html = fast.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return cachedTeamLogos
+                r.body?.string().orEmpty()
+            }
+            val map = extractTeamLogos(parse(html))
+            if (map.isNotEmpty()) {
+                cachedTeamLogos = map
+                cachedTeamLogosAt = now
+            }
+            cachedTeamLogos
+        } catch (_: Exception) {
+            cachedTeamLogos
+        }
+    }
+
+    /** Normaliza nombres de equipos quitando siglas comunes (FC, CF, CD, UD, SC...) para cruzar escudos entre guías. */
+    fun teamKey(name: String): String {
+        val n = Names.normalize(name)
+        val stripped = n.replace(Regex("\\b(fc|cf|cd|ud|rcd|sd|ad|rc|ca|ac|as|sc|ss|afc|bfc|ssc|rb|sv|tsg|vfb|vfl|fsv|bsc|club|de|del|la|el|the)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (stripped.length >= 3) stripped else n
+    }
+
+    fun extractTeamLogos(matches: List<Match>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        fun put(name: String, logo: String) {
+            if (name.isBlank() || logo.isBlank()) return
+            val full = Names.normalize(name)
+            val short = teamKey(name)
+            if (full.isNotBlank()) out.putIfAbsent(full, logo)
+            if (short.isNotBlank()) out.putIfAbsent(short, logo)
+        }
+        for (m in matches) {
+            put(m.home, m.homeLogo)
+            put(m.away, m.awayLogo)
+        }
+        return out
+    }
+
+    /** Rellena [Match.homeLogo] y [Match.awayLogo] en partidos de fútbol a partir del mapa de escudos. */
+    fun enrichLogos(matches: List<Match>, logos: Map<String, String>): List<Match> {
+        if (logos.isEmpty()) return matches
+        fun find(name: String): String {
+            if (name.isBlank()) return ""
+            return logos[Names.normalize(name)] ?: logos[teamKey(name)] ?: ""
+        }
+        return matches.map { m ->
+            if (!m.isFootball) m
+            else {
+                val hl = m.homeLogo.ifBlank { find(m.home) }
+                val al = m.awayLogo.ifBlank { find(m.away) }
+                if (hl == m.homeLogo && al == m.awayLogo) m else m.copy(homeLogo = hl, awayLogo = al)
+            }
+        }
+    }
+
+    private fun resolveImg(img: org.jsoup.nodes.Element?): String {
+        img ?: return ""
+        val raw = img.attr("alt-img").ifBlank { img.attr("src") }.trim()
+        if (raw.isBlank() || raw.startsWith("data:", true)) return ""
+        return when {
+            raw.startsWith("http://", true) || raw.startsWith("https://", true) -> raw
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("/") -> "https://www.futbolenlatv.es$raw"
+            else -> "https://www.futbolenlatv.es/$raw"
+        }
     }
 
     /** Convierte partidos en hora de Europe/Madrid a la zona horaria [targetZone] del dispositivo. */
@@ -100,11 +199,20 @@ object Schedule {
             val head = table.selectFirst("tr.cabeceraTabla")?.text() ?: continue
             val date = Regex("\\d{2}/\\d{2}/\\d{4}").find(head)?.value ?: continue
             var comp = ""
+            var compLogo = ""
             for (tr in table.select("tr")) {
-                if (tr.hasClass("cabeceraCompericion")) { comp = tr.text().trim(); continue }
+                if (tr.hasClass("cabeceraCompericion")) {
+                    comp = tr.text().trim()
+                    compLogo = resolveImg(tr.selectFirst("img"))
+                    continue
+                }
                 val time = tr.selectFirst("td.hora")?.text()?.trim() ?: continue
-                var home = tr.selectFirst("td.local")?.text()?.trim().orEmpty()
-                val away = tr.selectFirst("td.visitante")?.text()?.trim().orEmpty()
+                val localTd = tr.selectFirst("td.local")
+                val awayTd = tr.selectFirst("td.visitante")
+                var home = localTd?.text()?.trim().orEmpty()
+                val away = awayTd?.text()?.trim().orEmpty()
+                val homeLogo = resolveImg(localTd?.selectFirst("img"))
+                val awayLogo = resolveImg(awayTd?.selectFirst("img"))
                 if (home.isBlank() && away.isBlank()) {
                     home = tr.selectFirst("td.detalles")?.text()?.trim().orEmpty()
                     if (home.isBlank()) continue
@@ -114,7 +222,17 @@ object Schedule {
                     .filter { it.isNotBlank() && !it.contains("ver en directo", true) }
                     .distinct()
                 val rowComp = tr.selectFirst("td.detalles span.ajusteDoslineas")?.text()?.trim().orEmpty()
-                out += Match(date, time, rowComp.ifBlank { comp }, home, away, channels)
+                out += Match(
+                    date = date,
+                    time = time,
+                    competition = rowComp.ifBlank { comp },
+                    home = home,
+                    away = away,
+                    channels = channels,
+                    homeLogo = homeLogo,
+                    awayLogo = awayLogo,
+                    leagueLogo = compLogo,
+                )
             }
         }
         return out

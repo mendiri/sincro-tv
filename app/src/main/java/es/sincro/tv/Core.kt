@@ -410,7 +410,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
         mappedKeysCache = null
     }
 
-    fun mappingCount(): Int = db.mappingCount()
+    fun mappingCount(): Int = mappedKeys().size
 
     // ---------- Copia de seguridad (compatible v1 y v2) ----------
 

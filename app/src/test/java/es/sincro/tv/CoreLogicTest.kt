@@ -183,4 +183,36 @@ class CoreLogicTest {
         val same = Schedule.convertFromMadrid(list, TimeZone.getTimeZone("Europe/Madrid"))
         assertEquals("21:00", same.first().time)
     }
+
+    @Test
+    fun extraeYCruceEscudosDeEquiposYCompeticion() {
+        val ftv = Schedule.parse(loadRes("futbolenlatv.html"))
+        val withLogos = ftv.filter { it.homeLogo.startsWith("https://") && it.awayLogo.startsWith("https://") }
+        assertTrue("futbolenlatv.html debe incluir escudos de equipos", withLogos.isNotEmpty())
+
+        val logos = Schedule.extractTeamLogos(ftv)
+        val first = withLogos.first()
+        val liveGuideLike = listOf(
+            Match("09/12/2026", "21:00", "LaLiga", "${first.home} CF", "FC ${first.away}", listOf("DAZN"), sport = "Fútbol"),
+            Match("09/12/2026", "22:00", "NBA", "Lakers", "Celtics", listOf("M+"), sport = "Baloncesto"),
+        )
+        val enriched = Schedule.enrichLogos(liveGuideLike, logos)
+        assertEquals(first.homeLogo, enriched[0].homeLogo)
+        assertEquals(first.awayLogo, enriched[0].awayLogo)
+        assertEquals("", enriched[1].homeLogo)
+
+        val stgHtml = """
+            <section class="stg-schedule-group" data-day="2026-12-11">
+              <div class="stg-match" data-league="Fórmula 1">
+                <div class="stg-match-time"><time datetime="2026-12-11T15:00:00">15:00</time></div>
+                <img class="stg-match-league-logo" src="https://img2.sport-tv-guide.live/images/leaguem-f1-10.png">
+                <span class="stg-match-sport">Motor</span>
+                <a class="stg-match-event-link" href="/es/f1">GP de España</a>
+                <span class="stg-match-competition">Fórmula 1</span>
+              </div>
+            </section>
+        """.trimIndent()
+        val parsed = LiveGuide.parse(stgHtml, "11/12/2026")
+        assertEquals("https://img2.sport-tv-guide.live/images/leaguem-f1-10.png", parsed.first().leagueLogo)
+    }
 }

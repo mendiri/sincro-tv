@@ -43,6 +43,7 @@ import es.sincro.tv.player.DelayAudioProcessor
 import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.player.StreamWatchdog
 import es.sincro.tv.player.VideoConfig
+import es.sincro.tv.ui.CrestLoader
 import es.sincro.tv.ui.TvDialogs
 import es.sincro.tv.ui.Ui
 import es.sincro.tv.ui.Ui.badge
@@ -53,8 +54,10 @@ import es.sincro.tv.ui.Ui.lp
 import es.sincro.tv.ui.Ui.margins
 import es.sincro.tv.ui.Ui.text
 import es.sincro.tv.ui.Ui.vbox
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,16 +66,16 @@ import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /**
- * Reproductor IPTV + Radio sincronizada v3.0:
- * - Watchdog de imagen congelada (reconecta o salta al siguiente canal si no avanzan frames).
- * - Cambio de país directo en Gluetun (Raspberry Pi) sin bajar a WireGuard local del Fire TV.
- * - Diálogos nativos 10-foot UI (TvDialogs) coherentes con Sincro TV.
+ * Reproductor IPTV + Radio sincronizada v3.2:
+ * - Watchdog de imagen congelada con fallback automático a decodificador software.
+ * - Cambio de canal ↑ sube (+1) / ↓ baja (-1) con protección anti-rebote y cancelación asíncrona de sockets.
+ * - Cambio de país directo en Gluetun (Raspberry Pi) y diálogos nativos 10-foot UI (TvDialogs).
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private val app get() = App.instance
     private val prefs get() = app.prefs
-    private val scope = MainScope()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, _ -> })
     private val ui = Handler(Looper.getMainLooper())
     private val watchdog = StreamWatchdog()
 
@@ -100,6 +103,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private lateinit var drawerContent: LinearLayout
 
     private var video: ExoPlayer? = null
+    private var streamUserAgent: String = Http.UA
 
     private lateinit var title: String
     private var chans = listOf<Channel>()
@@ -123,6 +127,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private var afrApplied = false
     private var quickBarActive = false
     private var forceSoftwareVideo = false
+    private var lastChannelSwitchMs = 0L
 
     // Doble toque en ⏪ / ⏩: 1 toque = ±0,5 s; 2 toques rápidos (<420 ms) = ±5,0 s exactos (+4,5 s extra)
     private var lastSeekKeyCode = 0
@@ -143,6 +148,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         app.playlist.trimMemory()
+        CrestLoader.trimMemory()
         forceSoftwareVideo = prefs.softwareVideoDecoder
 
         title = intent.getStringExtra("title").orEmpty()
@@ -165,6 +171,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         )
 
         scope.launch {
+            streamUserAgent = withContext(Dispatchers.IO) { runCatching { app.playlist.userAgent }.getOrDefault(Http.UA) }
             if (prefs.networkMode != NetworkMode.DIRECT) {
                 center.text = if (prefs.networkMode in setOf(NetworkMode.AUTO, NetworkMode.GLUETUN)) {
                     "Verificando ruta Gluetun / VPN…"
@@ -173,7 +180,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                 }
                 withContext(Dispatchers.IO) { runCatching { Net.prepare(app, forceCheck = false) } }
             }
-            if (released || finishingFast) return@launch
+            if (released || finishingFast || isFinishing || isDestroyed) return@launch
             startVideo()
             applyAudioMix()
         }
@@ -326,12 +333,13 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private fun startVideo() {
         watchdog.reset()
         sameUrlRecoveries = 0
+        thread(name = "iptv-cancel-prev") { runCatching { Net.iptvStreamClient().dispatcher.cancelAll() } }
         video?.release()
         audioTracks = emptyList()
         val player = VideoConfig.buildExoPlayer(
             this,
             prefs.bufferProfile,
-            app.playlist.userAgent,
+            streamUserAgent,
             preferSoftwareVideo = forceSoftwareVideo,
         )
         video = player
@@ -357,7 +365,11 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
                         val okUrl = candidates.getOrNull(current).orEmpty()
                         val ext = VideoConfig.detectExt(okUrl)
                         if (ext.isNotBlank()) prefs.preferredStreamExt = ext
-                        sites.getOrNull(chIdx)?.takeIf { it.isNotBlank() }?.let { prefs.rememberIfEmpty(it, chans[chIdx]) }
+                        val curSite = sites.getOrNull(chIdx)?.takeIf { it.isNotBlank() }
+                        val curChan = chans.getOrNull(chIdx)
+                        if (curSite != null && curChan != null) {
+                            scope.launch(Dispatchers.IO) { runCatching { prefs.rememberIfEmpty(curSite, curChan) } }
+                        }
 
                         if (stallStartWallMs > 0L) {
                             val stalled = (SystemClock.elapsedRealtime() - stallStartWallMs) / 1000f
@@ -610,7 +622,10 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     }
 
     private fun switchToChannel(idx: Int) {
-        if (chans.isEmpty()) return
+        if (chans.isEmpty() || released || finishingFast) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastChannelSwitchMs < 220L) return
+        lastChannelSwitchMs = now
         val target = ((idx % chans.size) + chans.size) % chans.size
         ui.removeCallbacks(loadTimeout)
         watchdog.reset()
@@ -619,6 +634,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         current = 0; attempts = 0; sameUrlRecoveries = 0; wasReady = false; stallStartWallMs = 0L
         audioTracks = emptyList()
         errors.clear()
+        thread(name = "iptv-cancel-zap") { runCatching { Net.iptvStreamClient().dispatcher.cancelAll() } }
         video?.stop()
         load()
         showOverlay(interactive = false)
@@ -1061,16 +1077,16 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
 
         // 3. Con la barra rápida abierta (tras pulsar OK):
-        //    ←/→ navegan entre los 6 botones; ⏪/⏩ ajustan radio (1 toque ±0,5 s / 2 toques ±5 s); ↑/↓ cambian de canal
+        //    ←/→ navegan entre los 6 botones; ⏪/⏩ ajustan radio (1 toque ±0,5 s / 2 toques ±5 s); ↑ sube canal / ↓ baja canal
         if (quickBarActive) {
             if (!down) return super.dispatchKeyEvent(event)
             when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx - 1)
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx + 1)
                     return true
                 }
-                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_UP -> {
-                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx + 1)
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    if (event.repeatCount == 0 && chans.size >= 2) switchToChannel(chIdx - 1)
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND -> {
@@ -1094,14 +1110,14 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
 
         // 4. Viendo el vídeo limpio (sin barras abiertas):
-        //    ↑/↓: cambiar de canal · ⏪/⏩: radio ±0,5 s (×2: ±5 s) · ←: pista multiaudio TV · →: cajón lateral · OK: barra rápida
+        //    ↑ sube canal / ↓ baja canal · ⏪/⏩: radio ±0,5 s (×2: ±5 s) · ←: pista multiaudio TV · →: cajón lateral · OK: barra rápida
         if (!down) return super.dispatchKeyEvent(event)
         when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
-                if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx - 1)
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> if (event.repeatCount == 0) {
                 if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx + 1)
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> if (event.repeatCount == 0) {
+                if (chans.size < 2) showOverlay("Este evento solo tiene un canal") else switchToChannel(chIdx - 1)
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> if (event.repeatCount == 0) showAudioTrackDialog()
             KeyEvent.KEYCODE_DPAD_RIGHT -> if (event.repeatCount == 0) toggleDrawer()

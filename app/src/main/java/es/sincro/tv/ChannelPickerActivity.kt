@@ -24,21 +24,23 @@ import es.sincro.tv.ui.Ui.lp
 import es.sincro.tv.ui.Ui.margins
 import es.sincro.tv.ui.Ui.text
 import es.sincro.tv.ui.Ui.vbox
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Selector de canales IPTV v3.0 respaldado por SQLite WAL + DiffUtil:
+ * Selector de canales IPTV v3.2 respaldado por SQLite WAL + DiffUtil:
  * búsquedas instantáneas y navegación por categorías sin perder el foco del mando.
  */
 class ChannelPickerActivity : Activity() {
     private val app get() = App.instance
-    private val scope = MainScope()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, _ -> })
 
     private var site: String? = null
     private var siteName: String? = null
@@ -180,12 +182,21 @@ class ChannelPickerActivity : Activity() {
     }
 
     private fun choose(ch: Channel) {
-        site?.let {
-            app.prefs.setMapping(it, ch)
-            app.scheduleSyncPush()
+        val targetSite = site
+        if (targetSite != null) {
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    runCatching { app.prefs.setMapping(targetSite, ch) }
+                }
+                app.scheduleSyncPush()
+                if (!isFinishing && !isDestroyed) {
+                    startActivity(PlayerActivity.intent(this@ChannelPickerActivity, ch, title ?: ch.name))
+                    finish()
+                }
+            }
+        } else {
+            startActivity(PlayerActivity.intent(this, ch, title ?: ch.name))
         }
-        startActivity(PlayerActivity.intent(this, ch, title ?: ch.name))
-        if (site != null) finish()
     }
 
     override fun onDestroy() {

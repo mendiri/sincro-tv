@@ -39,6 +39,7 @@ import es.sincro.tv.net.ProtonCatalog
 import es.sincro.tv.net.SyncClient
 import es.sincro.tv.net.VpnController
 import es.sincro.tv.player.PlayerStateBus
+import es.sincro.tv.ui.CrestLoader
 import es.sincro.tv.ui.QrCode
 import es.sincro.tv.ui.TvDialogs
 import es.sincro.tv.ui.Ui
@@ -53,8 +54,11 @@ import es.sincro.tv.ui.Ui.margins
 import es.sincro.tv.ui.Ui.text
 import es.sincro.tv.ui.Ui.vbox
 import es.sincro.tv.web.SetupServer
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -65,7 +69,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private val app get() = App.instance
-    private val scope = MainScope()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, _ -> })
     private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var status: TextView
@@ -88,6 +92,8 @@ class MainActivity : Activity() {
     private var searching = false
     private var lastBackPressMs = 0L
     private var lastMappingCount = -1
+    @Volatile private var cachedLanIp: String? = null
+    private var renderJob: Job? = null
 
     /** Actualiza cada 60 s los badges EN VIVO y minutos transcurridos mientras la guía está visible. */
     private val liveTick = object : Runnable {
@@ -167,6 +173,10 @@ class MainActivity : Activity() {
 
         app.onConfigChanged = { loadAll(force = true) }
         startServer()
+        scope.launch {
+            cachedLanIp = withContext(Dispatchers.IO) { lanAddress() }
+            lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
+        }
         prepareVpnThenLoad()
         checkUpdate(silent = true)
     }
@@ -176,7 +186,7 @@ class MainActivity : Activity() {
         try { app.server = SetupServer().also { it.start() } } catch (_: Exception) { app.server = null }
     }
 
-    private fun settingsUrl() = "http://${lanAddress() ?: "IP-DEL-FIRE-TV"}:${SetupServer.PORT}"
+    private fun settingsUrl() = "http://${cachedLanIp ?: "IP-DEL-FIRE-TV"}:${SetupServer.PORT}"
 
     private fun prepareVpnThenLoad() {
         val needConsent = app.prefs.networkMode in setOf(NetworkMode.AUTO, NetworkMode.WIREGUARD) && app.vpn.isConfigured()
@@ -204,7 +214,7 @@ class MainActivity : Activity() {
         val p = app.prefs
         if (p.m3u.isBlank() && p.syncUrl.isBlank()) {
             help.visibility = View.VISIBLE
-            help.text = "Primero hay que configurar Sincro TV 3.1.\n\n" +
+            help.text = "Primero hay que configurar Sincro TV 3.2.\n\n" +
                 "Pulsa «Ajustes · QR» arriba para escanear el código con el móvil, o abre en tu navegador:\n\n" +
                 "    ${settingsUrl()}\n\n" +
                 "Ahí puedes introducir tu lista IPTV o conectar la sincronización centralizada con tu Raspberry Pi."
@@ -215,14 +225,15 @@ class MainActivity : Activity() {
         help.visibility = View.GONE
         loading = true
 
-        if (adapter.itemCount == 0 && p.m3u.isNotBlank()) {
-            GuideCache.load(filesDir)?.let { cached ->
-                showMatches(Schedule.upcoming(cached, Clock.local()))
-            }
-        }
-
         scope.launch {
             try {
+                if (cachedLanIp == null) {
+                    cachedLanIp = withContext(Dispatchers.IO) { lanAddress() }
+                }
+                if (adapter.itemCount == 0 && p.m3u.isNotBlank()) {
+                    val cached = withContext(Dispatchers.IO) { GuideCache.load(filesDir) }
+                    cached?.let { showMatches(Schedule.upcoming(it, Clock.local())) }
+                }
                 // 0. Sincronización centralizada con Raspberry Pi (si está configurada):
                 //    descarga cambios más recientes antes de cargar la guía y la lista IPTV.
                 if (p.syncUrl.isNotBlank()) {
@@ -534,7 +545,7 @@ class MainActivity : Activity() {
         val (dlg, _) = TvDialogs.showProgress(this, "Cargando catálogo de servidores Proton…")
         scope.launch {
             val res = withContext(Dispatchers.IO) { runCatching { ProtonCatalog.load(filesDir, forceRefresh) } }
-            dlg.dismiss()
+            TvDialogs.safeDismiss(dlg)
             res.onFailure { e ->
                 TvDialogs.showMessage(this@MainActivity, "Catálogo Proton", "No se pudo cargar la lista: ${e.message}")
             }.onSuccess { servers ->
@@ -637,7 +648,7 @@ class MainActivity : Activity() {
         val (dlg, _) = TvDialogs.showProgress(this, progressText)
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching(action).getOrElse { "Error: ${it.message}" } }
-            dlg.dismiss()
+            TvDialogs.safeDismiss(dlg)
             updateNetButtonLabel()
             lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
             TvDialogs.showMessage(this@MainActivity, "Red / VPN", result)
@@ -726,60 +737,68 @@ class MainActivity : Activity() {
     private fun showMatches(all: List<Match>) {
         lastAll = all
         if (::filterBtn.isInitialized) filterBtn.text = filterLabel()
-        val p = app.prefs
-        val teams = Follow.parse(p.team)
-        val leagues = Follow.parse(p.leagues)
-        val sportsSel = p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.map { Follow.sportKey(it) }.toSet()
+        renderJob?.cancel()
+        renderJob = scope.launch {
+            val p = app.prefs
+            val selected = selectedSport
+            val computed = withContext(Dispatchers.Default) {
+                val teams = Follow.parse(p.team)
+                val leagues = Follow.parse(p.leagues)
+                val sportsSel = p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.map { Follow.sportKey(it) }.toSet()
 
-        var ms = all.filter { sportsSel.isEmpty() || Follow.sportKey(it.sport) in sportsSel }
-        if (p.onlyTeams && (teams.isNotEmpty() || leagues.isNotEmpty())) {
-            ms = ms.filter { Follow.followsTeam(teams, it) || Follow.followsLeague(leagues, it) }
-        }
-        rebuildSportChips(ms)
-        if (selectedSport != null) {
-            ms = ms.filter { it.sport == selectedSport }
-        }
+                var baseMs = all.filter { sportsSel.isEmpty() || Follow.sportKey(it.sport) in sportsSel }
+                if (p.onlyTeams && (teams.isNotEmpty() || leagues.isNotEmpty())) {
+                    baseMs = baseMs.filter { Follow.followsTeam(teams, it) || Follow.followsLeague(leagues, it) }
+                }
+                val ms = if (selected != null) baseMs.filter { it.sport == selected } else baseMs
 
-        val now = Clock.local()
-        val today = Schedule.formatDate(now)
-        val countries = Stations.countryIndex(filesDir)
-        val mineSet = ms.filter { Follow.followsTeam(teams, it) }.toSet()
+                val now = Clock.local()
+                val today = Schedule.formatDate(now)
+                val countries = Stations.countryIndex(filesDir)
+                val mineSet = ms.filter { Follow.followsTeam(teams, it) }.toSet()
 
-        fun orderByMine(l: List<Match>): List<Match> {
-            val m1 = l.filter { it in mineSet }
-            return m1 + l.filterNot { it in mineSet }
-        }
+                fun orderByMine(l: List<Match>): List<Match> {
+                    val m1 = l.filter { it in mineSet }
+                    return m1 + l.filterNot { it in mineSet }
+                }
 
-        val liveList = orderByMine(ms.filter { it.isLive(now) })
-        val todayUpcoming = orderByMine(ms.filter { it.date == today && !it.isLive(now) })
-        val tomorrowList = orderByMine(ms.filter { it.date != today })
+                val liveList = orderByMine(ms.filter { it.isLive(now) })
+                val todayUpcoming = orderByMine(ms.filter { it.date == today && !it.isLive(now) })
+                val tomorrowList = orderByMine(ms.filter { it.date != today })
 
-        val rows = ArrayList<Row>()
-        if (liveList.isNotEmpty()) {
-            rows += Row.Section("●  EN DIRECTO AHORA (${liveList.size})", live = true)
-            liveList.forEach { m -> rows += Row.Item(m, m in mineSet, m.liveProgress(now), mappedCount(m), buildSubText(m, countries)) }
-        }
-        if (todayUpcoming.isNotEmpty()) {
-            rows += Row.Section("HOY (${todayUpcoming.size})", live = false)
-            todayUpcoming.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
-        }
-        if (tomorrowList.isNotEmpty()) {
-            rows += Row.Section("MAÑANA (${tomorrowList.size})", live = false)
-            tomorrowList.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
-        }
-
-        val hadFocus = list.focusedChild != null || currentFocus === filterBtn
-        adapter.submit(rows)
-        if (rows.isNotEmpty() && !hadFocus) {
-            val firstIdx = rows.indexOfFirst { it is Row.Item }.coerceAtLeast(0)
-            list.post { list.findViewHolderForAdapterPosition(firstIdx)?.itemView?.requestFocus() }
-        }
-        help.visibility = if (ms.isEmpty()) View.VISIBLE else View.GONE
-        if (ms.isEmpty()) {
-            help.text = if (p.onlyTeams) {
-                "Hoy y mañana no hay nada de lo que sigues. Pulsa «★ Lo que sigo» arriba para ver todos los partidos, o «Ver canal»."
-            } else {
-                "No hay partidos para hoy ni mañana. Pulsa «Ver canal» para elegir uno de tu lista."
+                val rows = ArrayList<Row>()
+                if (liveList.isNotEmpty()) {
+                    rows += Row.Section("●  EN DIRECTO AHORA (${liveList.size})", live = true)
+                    liveList.forEach { m -> rows += Row.Item(m, m in mineSet, m.liveProgress(now), mappedCount(m), buildSubText(m, countries)) }
+                }
+                if (todayUpcoming.isNotEmpty()) {
+                    rows += Row.Section("HOY (${todayUpcoming.size})", live = false)
+                    todayUpcoming.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
+                }
+                if (tomorrowList.isNotEmpty()) {
+                    rows += Row.Section("MAÑANA (${tomorrowList.size})", live = false)
+                    tomorrowList.forEach { m -> rows += Row.Item(m, m in mineSet, null, mappedCount(m), buildSubText(m, countries)) }
+                }
+                val diff = adapter.computeDiff(rows)
+                Triple(baseMs, rows, diff)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            val (baseMs, rows, diff) = computed
+            rebuildSportChips(baseMs)
+            val hadFocus = list.focusedChild != null || currentFocus === filterBtn
+            adapter.applyDiff(rows, diff)
+            if (rows.isNotEmpty() && !hadFocus) {
+                val firstIdx = rows.indexOfFirst { it is Row.Item }.coerceAtLeast(0)
+                list.post { list.findViewHolderForAdapterPosition(firstIdx)?.itemView?.requestFocus() }
+            }
+            val emptyResult = rows.none { it is Row.Item }
+            help.visibility = if (emptyResult) View.VISIBLE else View.GONE
+            if (emptyResult) {
+                help.text = if (p.onlyTeams) {
+                    "Hoy y mañana no hay nada de lo que sigues. Pulsa «★ Lo que sigo» arriba para ver todos los partidos, o «Ver canal»."
+                } else {
+                    "No hay partidos para hoy ni mañana. Pulsa «Ver canal» para elegir uno de tu lista."
+                }
             }
         }
     }
@@ -852,7 +871,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            dlg.dismiss()
+            TvDialogs.safeDismiss(dlg)
             f.onSuccess { Updater.install(this@MainActivity, it) }
                 .onFailure {
                     TvDialogs.showMessage(
@@ -1015,13 +1034,16 @@ class MainActivity : Activity() {
         ui.removeCallbacks(liveTick)
         ui.postDelayed(liveTick, 60_000L)
         updateNetButtonLabel()
-        // Evita reconstruir toda la lista al volver de un partido si no cambiaron las asignaciones (vuelta instantánea)
-        val mc = app.prefs.mappingCount()
-        if (lastAll.isNotEmpty() && lastMappingCount != mc) {
-            lastMappingCount = mc
-            showMatches(lastAll)
-        } else if (lastMappingCount < 0) {
-            lastMappingCount = mc
+        // Evita bloquear el hilo principal ni reconstruir la lista si no cambiaron las asignaciones
+        scope.launch {
+            val mc = withContext(Dispatchers.IO) { runCatching { app.prefs.mappingCount() }.getOrDefault(lastMappingCount) }
+            if (isFinishing || isDestroyed) return@launch
+            if (lastAll.isNotEmpty() && lastMappingCount != mc) {
+                lastMappingCount = mc
+                showMatches(lastAll)
+            } else if (lastMappingCount < 0) {
+                lastMappingCount = mc
+            }
         }
     }
 
@@ -1058,17 +1080,18 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         ui.removeCallbacksAndMessages(null)
+        renderJob?.cancel()
         scope.cancel()
         if (isFinishing) {
             app.onConfigChanged = null
             app.radio.stop()
             app.server?.stop(); app.server = null
-            val t = thread(name = "vpn-shutdown") { app.vpn.down() }
-            try { t.join(1500) } catch (_: Exception) { }
+            val t = thread(name = "vpn-shutdown") { runCatching { app.vpn.down() } }
+            try { t.join(350) } catch (_: Exception) { }
         }
     }
 
-    // ---------- Adapter con DiffUtil ----------
+    // ---------- Adapter con DiffUtil asíncrono y escudos ligeros ----------
 
     private sealed class Row {
         data class Section(val label: String, val live: Boolean) : Row()
@@ -1076,24 +1099,33 @@ class MainActivity : Activity() {
     }
 
     private inner class MatchAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private var items = listOf<Row>()
+        @Volatile private var items = listOf<Row>()
 
-        fun submit(newList: List<Row>) {
-            val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-                override fun getOldListSize() = items.size
+        fun computeDiff(newList: List<Row>): DiffUtil.DiffResult {
+            val oldList = items
+            return DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                override fun getOldListSize() = oldList.size
                 override fun getNewListSize() = newList.size
                 override fun areItemsTheSame(o: Int, n: Int): Boolean {
-                    val a = items[o]; val b = newList[n]
+                    val a = oldList[o]; val b = newList[n]
                     return when {
                         a is Row.Section && b is Row.Section -> a.label.substringBefore('(') == b.label.substringBefore('(')
                         a is Row.Item && b is Row.Item -> a.m.date == b.m.date && a.m.time == b.m.time && a.m.title == b.m.title
                         else -> false
                     }
                 }
-                override fun areContentsTheSame(o: Int, n: Int) = items[o] == newList[n]
+                override fun areContentsTheSame(o: Int, n: Int) = oldList[o] == newList[n]
             })
+        }
+
+        fun applyDiff(newList: List<Row>, diff: DiffUtil.DiffResult) {
             items = newList
             diff.dispatchUpdatesTo(this)
+        }
+
+        fun submit(newList: List<Row>) {
+            val diff = computeDiff(newList)
+            applyDiff(newList, diff)
         }
 
         override fun getItemViewType(position: Int) = if (items[position] is Row.Section) 0 else 1
@@ -1105,6 +1137,8 @@ class MainActivity : Activity() {
             val time: TextView,
             val liveBadge: TextView,
             val progress: ProgressBar,
+            val homeCrest: ImageView,
+            val awayCrest: ImageView,
             val title: TextView,
             val mappedBadge: TextView,
             val sub: TextView,
@@ -1144,16 +1178,27 @@ class MainActivity : Activity() {
             row.addView(leftCol, lp(ctx.dp(150)))
 
             val col = ctx.vbox()
-            val topLine = ctx.hbox()
+            val topLine = ctx.hbox().apply { gravity = Gravity.CENTER_VERTICAL }
+            val crestSize = ctx.dp(26)
+            val homeCrest = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                visibility = View.GONE
+            }
+            val awayCrest = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                visibility = View.GONE
+            }
             val title = ctx.text(21f, bold = true)
             val mappedBadge = ctx.badge("", Ui.OK).apply { visibility = View.GONE }
+            topLine.addView(homeCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(6), 0) })
+            topLine.addView(awayCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(10), 0) })
             topLine.addView(title, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             topLine.addView(mappedBadge.margins(l = ctx.dp(8)))
             val sub = ctx.text(14.5f, Ui.MUTED).apply { maxLines = 2; setPadding(0, ctx.dp(3), 0, 0) }
             col.addView(topLine)
             col.addView(sub)
             row.addView(col, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            return MatchVH(row, time, liveBadge, progress, title, mappedBadge, sub)
+            return MatchVH(row, time, liveBadge, progress, homeCrest, awayCrest, title, mappedBadge, sub)
         }
 
         override fun getItemCount() = items.size
@@ -1177,6 +1222,13 @@ class MainActivity : Activity() {
                     } else {
                         h.liveBadge.visibility = View.GONE
                         h.progress.visibility = View.GONE
+                    }
+                    if (m.homeLogo.isNotBlank() || m.awayLogo.isNotBlank()) {
+                        CrestLoader.load(h.homeCrest, m.homeLogo)
+                        CrestLoader.load(h.awayCrest, m.awayLogo)
+                    } else {
+                        CrestLoader.load(h.homeCrest, m.leagueLogo)
+                        CrestLoader.load(h.awayCrest, "")
                     }
                     h.title.text = if (r.mine) Ui.starred(m.title) else m.title
                     if (r.mapped > 0) {

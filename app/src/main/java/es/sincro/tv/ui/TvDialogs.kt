@@ -35,6 +35,19 @@ object TvDialogs {
         val onClick: () -> Unit,
     )
 
+    private fun isActivitySafe(activity: Activity): Boolean =
+        !activity.isFinishing && !activity.isDestroyed
+
+    private fun safeShow(activity: Activity, dlg: Dialog): Boolean {
+        if (!isActivitySafe(activity)) return false
+        return runCatching { dlg.show(); true }.getOrDefault(false)
+    }
+
+    fun safeDismiss(dlg: Dialog?) {
+        if (dlg == null) return
+        runCatching { if (dlg.isShowing) dlg.dismiss() }
+    }
+
     private fun createShell(activity: Activity, widthDp: Int = 560, cancelable: Boolean = true): Pair<Dialog, LinearLayout> {
         val dlg = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -64,7 +77,8 @@ object TvDialogs {
         negativeLabel: String = "Cerrar",
         onNegative: (() -> Unit)? = null,
         widthDp: Int = 580,
-    ): Dialog {
+    ): Dialog? {
+        if (!isActivitySafe(activity)) return null
         val (dlg, card) = createShell(activity, widthDp = widthDp)
         card.addView(activity.text(21f, Ui.FG, bold = true).apply { text = title })
         if (!subtitle.isNullOrBlank()) {
@@ -82,7 +96,7 @@ object TvDialogs {
                 isClickable = true
                 setPadding(activity.dp(16), activity.dp(10), activity.dp(16), activity.dp(10))
                 setOnClickListener {
-                    dlg.dismiss()
+                    safeDismiss(dlg)
                     opt.onClick()
                 }
             }
@@ -126,14 +140,14 @@ object TvDialogs {
         footer.addView(
             Ui.run {
                 activity.button(negativeLabel, compact = true) {
-                    dlg.dismiss()
+                    safeDismiss(dlg)
                     onNegative?.invoke()
                 }
             },
         )
         card.addView(footer, lp())
 
-        dlg.show()
+        if (!safeShow(activity, dlg)) return null
         (selectedFocus ?: firstFocus)?.let { target ->
             scroll.post { target.requestFocus() }
         }
@@ -153,7 +167,8 @@ object TvDialogs {
         onNeutral: (() -> Unit)? = null,
         customContent: View? = null,
         widthDp: Int = 540,
-    ): Dialog {
+    ): Dialog? {
+        if (!isActivitySafe(activity)) return null
         val (dlg, card) = createShell(activity, widthDp = widthDp)
         card.addView(activity.text(21f, Ui.FG, bold = true).apply { text = title })
         if (customContent != null) {
@@ -176,7 +191,7 @@ object TvDialogs {
             footer.addView(
                 Ui.run {
                     activity.button(neutralLabel, compact = true) {
-                        dlg.dismiss()
+                        safeDismiss(dlg)
                         onNeutral?.invoke()
                     }
                 }.margins(r = activity.dp(8)),
@@ -186,7 +201,7 @@ object TvDialogs {
             footer.addView(
                 Ui.run {
                     activity.button(negativeLabel, compact = true) {
-                        dlg.dismiss()
+                        safeDismiss(dlg)
                         onNegative?.invoke()
                     }
                 }.margins(r = activity.dp(8)),
@@ -194,19 +209,20 @@ object TvDialogs {
         }
         val okBtn = Ui.run {
             activity.button(positiveLabel, compact = true) {
-                dlg.dismiss()
+                safeDismiss(dlg)
                 onPositive?.invoke()
             }
         }
         footer.addView(okBtn)
         card.addView(footer, lp())
-        dlg.show()
+        if (!safeShow(activity, dlg)) return null
         okBtn.post { okBtn.requestFocus() }
         return dlg
     }
 
     /** Diálogo de progreso no bloqueante visualmente pulido para operaciones de red/descarga. */
-    fun showProgress(activity: Activity, message: String): Pair<Dialog, (String) -> Unit> {
+    fun showProgress(activity: Activity, message: String): Pair<Dialog?, (String) -> Unit> {
+        if (!isActivitySafe(activity)) return null to {}
         val (dlg, card) = createShell(activity, widthDp = 460, cancelable = false)
         val row = activity.hbox()
         val spinner = ProgressBar(activity).apply { isIndeterminate = true }
@@ -214,7 +230,9 @@ object TvDialogs {
         row.addView(spinner, lp(activity.dp(34), activity.dp(34)).apply { setMargins(0, 0, activity.dp(16), 0) })
         row.addView(tv, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(row, lp())
-        dlg.show()
-        return dlg to { txt -> tv.text = txt }
+        if (!safeShow(activity, dlg)) return null to {}
+        return dlg to { txt ->
+            if (isActivitySafe(activity)) runCatching { tv.text = txt }
+        }
     }
 }

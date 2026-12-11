@@ -20,6 +20,7 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
         db.enableWriteAheadLogging()
         db.execSQL("PRAGMA synchronous = NORMAL")
         db.execSQL("PRAGMA temp_store = MEMORY")
+        db.execSQL("PRAGMA busy_timeout = 5000")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -115,7 +116,7 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
         val groupNormCache = HashMap<String, String>(512)
         val groupCountryCache = HashMap<String, Set<String>?>(512)
 
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.execSQL("DROP INDEX IF EXISTS idx_channels_grp")
             db.delete("channels", null, null)
@@ -241,7 +242,7 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
 
     fun setMappings(siteKey: String, list: List<Channel>) {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("mappings", "site_key = ?", arrayOf(siteKey))
             val unique = list.filter { it.url.isNotBlank() && !Playlist.isHeader(it.name) }.distinctBy { it.url }
@@ -264,7 +265,7 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
     fun setMappingsBulkRaw(all: Map<String, List<Channel>>) {
         if (all.isEmpty()) return
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             val stmt = db.compileStatement("INSERT INTO mappings(site_key, pos, name, grp, url) VALUES(?,?,?,?,?)")
             for ((key, list) in all) {

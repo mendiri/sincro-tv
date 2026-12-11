@@ -94,13 +94,15 @@ object LiveGuide {
         val es = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = tz }
         val tomorrow = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
         val pages = Executors.newFixedThreadPool(6)
-        val days = Executors.newFixedThreadPool(2)
+        val days = Executors.newFixedThreadPool(3)
         try {
             val today = days.submit<List<Match>> { day(want, es.format(now.time), null, tz, pages) }
             val next = days.submit<List<Match>> { day(want, es.format(tomorrow.time), iso.format(tomorrow.time), tz, pages) }
+            val logosJob = days.submit<Map<String, String>> { Schedule.fetchTeamLogosCached() }
             val out = today.get() + runCatching { next.get() }.getOrDefault(emptyList())
             if (out.isEmpty()) throw IOException("No he podido leer la programación de Live Guide (puede que la web haya cambiado)")
-            return Schedule.upcoming(out, now)
+            val logos = runCatching { logosJob.get(2, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyMap())
+            return Schedule.upcoming(Schedule.enrichLogos(out, logos), now)
         } catch (e: java.util.concurrent.ExecutionException) {
             throw (e.cause as? Exception) ?: e
         } finally {
@@ -317,6 +319,15 @@ object LiveGuide {
             val sport = card.selectFirst(".stg-match-sport")?.text()?.trim().orEmpty()
             val league = card.selectFirst(".stg-match-competition")?.text()?.trim().orEmpty()
                 .ifBlank { card.attr("data-league").trim() }
+            val leagueLogo = card.selectFirst("img.stg-match-league-logo")?.let { img ->
+                val src = img.attr("src").ifBlank { img.attr("data-src") }.trim()
+                when {
+                    src.startsWith("http://", true) || src.startsWith("https://", true) -> src
+                    src.startsWith("//") -> "https:$src"
+                    src.startsWith("/") -> "$BASE$src"
+                    else -> ""
+                }
+            }.orEmpty()
             val stations = card.select(".stg-match-stations .stg-station").mapNotNull { st ->
                 val rawTitle = st.attr("title").ifBlank { st.selectFirst("img")?.attr("alt").orEmpty() }
                 val cleanName = rawTitle.substringBefore("·").replace("[]", "").trim()
@@ -338,6 +349,7 @@ object LiveGuide {
                 stations.map { it.first },
                 normalizeSportName(sport),
                 stations.map { it.second },
+                leagueLogo = leagueLogo,
             )
         }
         return out
