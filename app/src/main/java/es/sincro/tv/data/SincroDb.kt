@@ -20,7 +20,8 @@ class SincroDb(ctx: Context) : SQLiteOpenHelper(ctx, "sincrotv2.db", null, VERSI
         db.enableWriteAheadLogging()
         db.execSQL("PRAGMA synchronous = NORMAL")
         db.execSQL("PRAGMA temp_store = MEMORY")
-        db.execSQL("PRAGMA busy_timeout = 5000")
+        // En Android SQLite, PRAGMA busy_timeout devuelve una fila: execSQL() lanza SQLiteException (SQLITE_OK)
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
