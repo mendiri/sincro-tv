@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
  *   para reintentarse automáticamente sin perder los escudos ya obtenidos.
  */
 object TeamLogos {
-    private const val FILE_NAME = "team_logos_v3.json"
+    private const val FILE_NAME = "team_logos_v4.json"
     private const val TTL_COMPLETE_MS = 24 * 3600_000L
     private const val TTL_PARTIAL_MS = 60_000L
 
@@ -542,6 +542,12 @@ object TeamLogos {
         .replace(Regex("\\s+"), " ")
         .trim()
 
+    private val CLUB_PREFIX_STRIP = setOf(
+        "real", "deportivo", "sporting", "racing", "recreativo", "cultural",
+        "gimnastic", "gimnastica", "olympique", "borussia", "eintracht",
+        "dynamo", "dinamo", "spartak", "lokomotiv", "stade", "atletico",
+    )
+
     private fun registerTeamKey(
         out: MutableMap<String, String>,
         raw: String,
@@ -558,6 +564,15 @@ object TeamLogos {
         }
         if (key.length >= 3 && key !in blocked) {
             out.putIfAbsent(key, url)
+        }
+        // Si el club empieza por un prefijo clásico ("Real Zaragoza", "Real Oviedo", "Deportivo Alavés", "Borussia Dortmund"),
+        // registra también el nombre corto ("zaragoza", "oviedo", "alaves", "dortmund") salvo ciudades ambiguas ("madrid", "paris"…).
+        val parts = key.split(' ').filter { it.isNotBlank() }
+        if (parts.size >= 2 && parts[0] in CLUB_PREFIX_STRIP) {
+            val rest = parts.drop(1).joinToString(" ")
+            if (rest.length >= 5 && rest !in GENERIC_WORDS) {
+                out.putIfAbsent(rest, url)
+            }
         }
     }
 

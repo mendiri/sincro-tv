@@ -245,6 +245,9 @@ class CoreLogicTest {
             {"sports":[{"leagues":[{"teams":[
               {"team":{"displayName":"Paris FC","shortDisplayName":"Paris FC","name":"Paris FC","location":"Paris","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/paris_fc.png"}]}},
               {"team":{"displayName":"FC Cartagena","shortDisplayName":"Cartagena","name":"FC Cartagena","location":"Cartagena","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/5419.png"}]}},
+              {"team":{"displayName":"Real Zaragoza","shortDisplayName":"Real Zaragoza","name":"Real Zaragoza","location":"Real Zaragoza","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/91.png"}]}},
+              {"team":{"displayName":"Real Oviedo","shortDisplayName":"Real Oviedo","name":"Real Oviedo","location":"Real Oviedo","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/92.png"}]}},
+              {"team":{"displayName":"Real Madrid","shortDisplayName":"Real Madrid","name":"Real Madrid","location":"Real Madrid","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/86.png"}]}},
               {"team":{"displayName":"Sevilla","shortDisplayName":"Sevilla","name":"Sevilla","location":"Sevilla","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/243.png"}]}},
               {"team":{"displayName":"Villarreal","shortDisplayName":"Villarreal","name":"Villarreal","location":"Villarreal","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/102.png"}]}}
             ]}]}]}
@@ -269,6 +272,7 @@ class CoreLogicTest {
             <img alt="Asisa Joventut logo" src="https://static.acb.com/joventut.png">
             <img alt="Kosner Baskonia logo" src="https://static.acb.com/baskonia.png">
             <img alt="Unicaja logo" src="https://static.acb.com/unicaja.png">
+            <img alt="Casademont Zaragoza logo" src="https://static.acb.com/zaragoza_acb.png">
             """.trimIndent(),
         )
 
@@ -282,6 +286,8 @@ class CoreLogicTest {
                 Match("14/12/2026", "21:00", "Copa del Rey", "Cartagena", "Sevilla", listOf("DAZN"), sport = "Fútbol"),
                 Match("14/12/2026", "21:00", "Copa del Rey", "Antequera", "Villarreal", listOf("DAZN"), sport = "Fútbol"),
                 Match("14/12/2026", "18:00", "Liga Endesa", "Joventut", "Unicaja", listOf("M+"), sport = "Baloncesto"),
+                Match("15/12/2026", "21:00", "Copa del Rey", "Zaragoza", "Oviedo", listOf("LA 1"), sport = "Fútbol"),
+                Match("15/12/2026", "19:00", "Liga Endesa", "Zaragoza", "Baskonia", listOf("M+"), sport = "Baloncesto"),
             ),
             catalog,
         )
@@ -289,16 +295,21 @@ class CoreLogicTest {
         // Baloncesto: Paris usa Paris Basketball (NO Paris FC!) y Olympiakos (con k) casa con Olympiacos
         assertEquals("https://cdn.euro/paris_basket.png", enriched[0].homeLogo)
         assertEquals("https://cdn.euro/oly.png", enriched[0].awayLogo)
-        // Copa del Rey: Cartagena (ESPN Copa) + Antequera (futbolenlatv)
+        // Copa del Rey: Cartagena (ESPN Copa) + Antequera (futbolenlatv) + Real Zaragoza / Real Oviedo sin prefijo "Real"
         assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/5419.png&h=64&w=64", enriched[1].homeLogo)
         assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/243.png&h=64&w=64", enriched[1].awayLogo)
         assertEquals("https://static.futbolenlatv.com/img/32/antequera.png", enriched[2].homeLogo)
         assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/102.png&h=64&w=64", enriched[2].awayLogo)
-        // ACB Liga Endesa
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/91.png&h=64&w=64", enriched[4].homeLogo)
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/92.png&h=64&w=64", enriched[4].awayLogo)
+        // ACB Liga Endesa: Zaragoza en baloncesto usa Casademont Zaragoza (NO Real Zaragoza de fútbol!)
         assertEquals("https://static.acb.com/joventut.png", enriched[3].homeLogo)
         assertEquals("https://static.acb.com/unicaja.png", enriched[3].awayLogo)
+        assertEquals("https://static.acb.com/zaragoza_acb.png", enriched[5].homeLogo)
+        assertEquals("https://static.acb.com/baskonia.png", enriched[5].awayLogo)
         // Paris FC en fútbol NO debe secuestrar "Paris" genérico ni sustituir baloncesto si falta
         val noBasketCat = TeamLogos.Catalog(general = general, basket = emptyMap(), complete = false)
         assertEquals("", TeamLogos.lookupForSport("Paris", "Baloncesto", noBasketCat))
+        assertFalse("Real Madrid no debe registrar 'madrid' pelado", espnFootball.containsKey("madrid"))
     }
 }

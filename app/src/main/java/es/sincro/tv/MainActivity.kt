@@ -1187,6 +1187,7 @@ class MainActivity : Activity() {
             val time: TextView,
             val liveBadge: TextView,
             val progress: ProgressBar,
+            val starView: TextView,
             val homeCrest: ImageView,
             val homeTitle: TextView,
             val vsSep: TextView,
@@ -1233,6 +1234,10 @@ class MainActivity : Activity() {
             val col = ctx.vbox()
             val topLine = ctx.hbox().apply { gravity = Gravity.CENTER_VERTICAL }
             val crestSize = ctx.dp(26)
+            val starView = ctx.text(18f, Ui.STAR, bold = true).apply {
+                text = "★"
+                visibility = View.GONE
+            }
             val homeCrest = ImageView(ctx).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 visibility = View.GONE
@@ -1254,6 +1259,7 @@ class MainActivity : Activity() {
             }
             val spacer = View(ctx)
             val mappedBadge = ctx.badge("", Ui.OK).apply { visibility = View.GONE }
+            topLine.addView(starView, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, 0, ctx.dp(7), 0) })
             topLine.addView(homeCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(7), 0) })
             topLine.addView(homeTitle, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             topLine.addView(vsSep, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -1265,7 +1271,7 @@ class MainActivity : Activity() {
             col.addView(topLine)
             col.addView(sub)
             row.addView(col, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            return MatchVH(row, time, liveBadge, progress, homeCrest, homeTitle, vsSep, awayCrest, awayTitle, spacer, mappedBadge, sub)
+            return MatchVH(row, time, liveBadge, progress, starView, homeCrest, homeTitle, vsSep, awayCrest, awayTitle, spacer, mappedBadge, sub)
         }
 
         override fun getItemCount() = items.size
@@ -1291,8 +1297,9 @@ class MainActivity : Activity() {
                         h.liveBadge.visibility = View.GONE
                         h.progress.visibility = View.GONE
                     }
+                    h.starView.visibility = if (r.mine) View.VISIBLE else View.GONE
                     if (m.away.isNotBlank()) {
-                        // Cada escudo junto a su propio equipo: [homeCrest] Local – [awayCrest] Visitante
+                        // Estrella (si favorito) + cada escudo junto a su propio equipo: ★ [homeCrest] Local – [awayCrest] Visitante
                         CrestLoader.load(h.homeCrest, m.homeLogo)
                         CrestLoader.load(h.awayCrest, m.awayLogo)
                         val maxTeamW = ctx.dp(270)
@@ -1301,7 +1308,7 @@ class MainActivity : Activity() {
                             width = ViewGroup.LayoutParams.WRAP_CONTENT
                             weight = 0f
                         }
-                        h.homeTitle.text = if (r.mine) Ui.starred(m.home) else m.home
+                        h.homeTitle.text = m.home
                         h.vsSep.visibility = View.VISIBLE
                         h.awayTitle.visibility = View.VISIBLE
                         h.awayTitle.maxWidth = maxTeamW
@@ -1315,7 +1322,7 @@ class MainActivity : Activity() {
                             width = 0
                             weight = 1f
                         }
-                        h.homeTitle.text = if (r.mine) Ui.starred(m.home) else m.home
+                        h.homeTitle.text = m.home
                         h.vsSep.visibility = View.GONE
                         h.awayTitle.visibility = View.GONE
                         h.spacer.visibility = View.GONE
