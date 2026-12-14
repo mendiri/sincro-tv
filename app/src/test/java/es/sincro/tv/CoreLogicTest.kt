@@ -237,4 +237,68 @@ class CoreLogicTest {
         val ftvFast = TeamLogos.parseFutbolEnLaTvFast(loadRes("futbolenlatv.html"))
         assertTrue("La extracción regex de futbolenlatv debe sacar decenas de escudos", ftvFast.size >= 10)
     }
+
+    @Test
+    fun teamLogosPorDeporteEuroligaAcbYCopaDelRey() {
+        val espnFootball = TeamLogos.parseEspnTeamsJson(
+            """
+            {"sports":[{"leagues":[{"teams":[
+              {"team":{"displayName":"Paris FC","shortDisplayName":"Paris FC","name":"Paris FC","location":"Paris","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/paris_fc.png"}]}},
+              {"team":{"displayName":"FC Cartagena","shortDisplayName":"Cartagena","name":"FC Cartagena","location":"Cartagena","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/5419.png"}]}},
+              {"team":{"displayName":"Sevilla","shortDisplayName":"Sevilla","name":"Sevilla","location":"Sevilla","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/243.png"}]}},
+              {"team":{"displayName":"Villarreal","shortDisplayName":"Villarreal","name":"Villarreal","location":"Villarreal","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/102.png"}]}}
+            ]}]}]}
+            """.trimIndent(),
+        )
+        val ftvCopa = TeamLogos.parseFutbolEnLaTvFast(
+            """
+            <td class="local"><span title="Antequera">Antequera</span><img src="x.webp" alt-img="https://static.futbolenlatv.com/img/32/antequera.png"></td>
+            """.trimIndent(),
+        )
+        val euroleague = TeamLogos.parseEuroleagueClubsJson(
+            """
+            {"data":[
+              {"code":"OLY","name":"Olympiacos Piraeus","abbreviatedName":"Olympiacos","editorialName":"Olympiacos","images":{"crest":"https://cdn.euro/oly.png"}},
+              {"code":"PRS","name":"Paris Basketball","abbreviatedName":"Paris","editorialName":"Paris","images":{"crest":"https://cdn.euro/paris_basket.png"}},
+              {"code":"MIL","name":"Armani Olimpia Milan","abbreviatedName":"Milan","editorialName":"Milan","images":{"crest":"https://cdn.euro/milan.png"}}
+            ]}
+            """.trimIndent(),
+        )
+        val acb = TeamLogos.parseAcbClubsHtml(
+            """
+            <img alt="Asisa Joventut logo" src="https://static.acb.com/joventut.png">
+            <img alt="Kosner Baskonia logo" src="https://static.acb.com/baskonia.png">
+            <img alt="Unicaja logo" src="https://static.acb.com/unicaja.png">
+            """.trimIndent(),
+        )
+
+        val general = LinkedHashMap<String, String>(espnFootball).apply { putAll(ftvCopa) }
+        val basket = LinkedHashMap<String, String>(euroleague).apply { putAll(acb) }
+        val catalog = TeamLogos.Catalog(general = general, basket = basket, complete = true)
+
+        val enriched = TeamLogos.enrich(
+            listOf(
+                Match("14/12/2026", "20:45", "Euroleague", "Paris", "Olympiakos", listOf("M+"), sport = "Baloncesto"),
+                Match("14/12/2026", "21:00", "Copa del Rey", "Cartagena", "Sevilla", listOf("DAZN"), sport = "Fútbol"),
+                Match("14/12/2026", "21:00", "Copa del Rey", "Antequera", "Villarreal", listOf("DAZN"), sport = "Fútbol"),
+                Match("14/12/2026", "18:00", "Liga Endesa", "Joventut", "Unicaja", listOf("M+"), sport = "Baloncesto"),
+            ),
+            catalog,
+        )
+
+        // Baloncesto: Paris usa Paris Basketball (NO Paris FC!) y Olympiakos (con k) casa con Olympiacos
+        assertEquals("https://cdn.euro/paris_basket.png", enriched[0].homeLogo)
+        assertEquals("https://cdn.euro/oly.png", enriched[0].awayLogo)
+        // Copa del Rey: Cartagena (ESPN Copa) + Antequera (futbolenlatv)
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/5419.png&h=64&w=64", enriched[1].homeLogo)
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/243.png&h=64&w=64", enriched[1].awayLogo)
+        assertEquals("https://static.futbolenlatv.com/img/32/antequera.png", enriched[2].homeLogo)
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/102.png&h=64&w=64", enriched[2].awayLogo)
+        // ACB Liga Endesa
+        assertEquals("https://static.acb.com/joventut.png", enriched[3].homeLogo)
+        assertEquals("https://static.acb.com/unicaja.png", enriched[3].awayLogo)
+        // Paris FC en fútbol NO debe secuestrar "Paris" genérico ni sustituir baloncesto si falta
+        val noBasketCat = TeamLogos.Catalog(general = general, basket = emptyMap(), complete = false)
+        assertEquals("", TeamLogos.lookupForSport("Paris", "Baloncesto", noBasketCat))
+    }
 }

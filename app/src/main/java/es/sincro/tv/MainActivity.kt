@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -234,7 +235,7 @@ class MainActivity : Activity() {
                 val initialLogos = withContext(Dispatchers.IO) { TeamLogos.loadCached(filesDir) }
                 if (adapter.itemCount == 0 && p.m3u.isNotBlank()) {
                     val cached = withContext(Dispatchers.IO) { GuideCache.load(filesDir) }
-                    cached?.let { showMatches(TeamLogos.enrich(Schedule.upcoming(it, Clock.local()), initialLogos)) }
+                    cached?.let { showMatches(TeamLogos.enrich(Schedule.upcoming(it, Clock.local()), initialLogos, replaceExisting = true)) }
                 }
                 // 0. Sincronización centralizada con Raspberry Pi (si está configurada):
                 //    descarga cambios más recientes antes de cargar la guía y la lista IPTV.
@@ -257,11 +258,13 @@ class MainActivity : Activity() {
                 }
 
                 // 1. Descarga la guía PRIMERO (antes de levantar la VPN WireGuard interna),
-                //    junto al catálogo persistente de escudos (ESPN 64x64 + futbolenlatv regex, caché 24 h).
+                //    junto al catálogo persistente de escudos por deporte (Euroliga/ACB/ESPN/futbolenlatv).
                 status.text = "Actualizando la guía deportiva…"
                 guideNote = null
+                val hasMissingCrests = lastAll.any { it.away.isNotBlank() && (it.homeLogo.isBlank() || it.awayLogo.isBlank()) }
+                val forceLogos = force && (!initialLogos.complete || hasMissingCrests)
                 val logosJob = async(Dispatchers.IO) {
-                    runCatching { TeamLogos.refreshIfStale(filesDir) }.getOrDefault(initialLogos)
+                    runCatching { TeamLogos.refreshIfStale(filesDir, force = forceLogos) }.getOrDefault(initialLogos)
                 }
                 val matchesJob = async(Dispatchers.IO) {
                     val first: () -> List<Match> = if (p.guide == "futbolenlatv") Schedule::fetch else LiveGuide::fetch
@@ -298,9 +301,9 @@ class MainActivity : Activity() {
                 // al terminar enriquece suavemente la lista sin bloquear el arranque.
                 if (!logosJob.isCompleted) {
                     scope.launch {
-                        val freshLogos = runCatching { logosJob.await() }.getOrDefault(emptyMap())
-                        if (freshLogos.isNotEmpty() && lastAll.isNotEmpty() && !isFinishing && !isDestroyed) {
-                            val updated = TeamLogos.enrich(lastAll, freshLogos)
+                        val freshLogos = runCatching { logosJob.await() }.getOrDefault(TeamLogos.Catalog())
+                        if (freshLogos.isNotEmpty && lastAll.isNotEmpty() && !isFinishing && !isDestroyed) {
+                            val updated = TeamLogos.enrich(lastAll, freshLogos, replaceExisting = true)
                             if (updated != lastAll) {
                                 showMatches(updated)
                                 withContext(Dispatchers.IO) { GuideCache.save(filesDir, updated) }
@@ -319,6 +322,23 @@ class MainActivity : Activity() {
                             loading = false
                             startActivityForResult(consent, REQ_VPN)
                             return@launch
+                        }
+                    }
+                    // Si levantar WireGuard cortó alguna descarga del catálogo de escudos (ej. futbolenlatv/Euroliga),
+                    // completamos el catálogo ya sobre el túnel estabilizado y re-enriquecemos la guía.
+                    scope.launch {
+                        runCatching { logosJob.await() }
+                        if (!TeamLogos.isComplete(filesDir) && !isFinishing && !isDestroyed) {
+                            val recovered = withContext(Dispatchers.IO) {
+                                runCatching { TeamLogos.refreshIfStale(filesDir, force = true) }.getOrDefault(TeamLogos.Catalog())
+                            }
+                            if (recovered.isNotEmpty && lastAll.isNotEmpty() && !isFinishing && !isDestroyed) {
+                                val updated = TeamLogos.enrich(lastAll, recovered, replaceExisting = true)
+                                if (updated != lastAll) {
+                                    showMatches(updated)
+                                    withContext(Dispatchers.IO) { GuideCache.save(filesDir, updated) }
+                                }
+                            }
                         }
                     }
                     // Tras estabilizar la interfaz WireGuard, reintenta los escudos visibles cuyos sockets pudieron cortarse al subir la VPN
@@ -1168,8 +1188,11 @@ class MainActivity : Activity() {
             val liveBadge: TextView,
             val progress: ProgressBar,
             val homeCrest: ImageView,
+            val homeTitle: TextView,
+            val vsSep: TextView,
             val awayCrest: ImageView,
-            val title: TextView,
+            val awayTitle: TextView,
+            val spacer: View,
             val mappedBadge: TextView,
             val sub: TextView,
         ) : RecyclerView.ViewHolder(row)
@@ -1214,21 +1237,35 @@ class MainActivity : Activity() {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 visibility = View.GONE
             }
+            val homeTitle = ctx.text(21f, bold = true).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val vsSep = ctx.text(20f, Ui.MUTED, bold = true).apply {
+                text = " – "
+            }
             val awayCrest = ImageView(ctx).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 visibility = View.GONE
             }
-            val title = ctx.text(21f, bold = true)
+            val awayTitle = ctx.text(21f, bold = true).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val spacer = View(ctx)
             val mappedBadge = ctx.badge("", Ui.OK).apply { visibility = View.GONE }
-            topLine.addView(homeCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(6), 0) })
-            topLine.addView(awayCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(10), 0) })
-            topLine.addView(title, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            topLine.addView(homeCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(7), 0) })
+            topLine.addView(homeTitle, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            topLine.addView(vsSep, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            topLine.addView(awayCrest, lp(crestSize, crestSize).apply { setMargins(0, 0, ctx.dp(7), 0) })
+            topLine.addView(awayTitle, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            topLine.addView(spacer, lp(0, 1, 1f))
             topLine.addView(mappedBadge.margins(l = ctx.dp(8)))
             val sub = ctx.text(14.5f, Ui.MUTED).apply { maxLines = 2; setPadding(0, ctx.dp(3), 0, 0) }
             col.addView(topLine)
             col.addView(sub)
             row.addView(col, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            return MatchVH(row, time, liveBadge, progress, homeCrest, awayCrest, title, mappedBadge, sub)
+            return MatchVH(row, time, liveBadge, progress, homeCrest, homeTitle, vsSep, awayCrest, awayTitle, spacer, mappedBadge, sub)
         }
 
         override fun getItemCount() = items.size
@@ -1243,6 +1280,7 @@ class MainActivity : Activity() {
                 is Row.Item -> {
                     val h = holder as MatchVH
                     val m = r.m
+                    val ctx = h.row.context
                     h.time.text = m.time
                     if (r.live != null) {
                         h.liveBadge.visibility = View.VISIBLE
@@ -1253,14 +1291,35 @@ class MainActivity : Activity() {
                         h.liveBadge.visibility = View.GONE
                         h.progress.visibility = View.GONE
                     }
-                    if (m.homeLogo.isNotBlank() || m.awayLogo.isNotBlank()) {
+                    if (m.away.isNotBlank()) {
+                        // Cada escudo junto a su propio equipo: [homeCrest] Local – [awayCrest] Visitante
                         CrestLoader.load(h.homeCrest, m.homeLogo)
                         CrestLoader.load(h.awayCrest, m.awayLogo)
+                        val maxTeamW = ctx.dp(270)
+                        h.homeTitle.maxWidth = maxTeamW
+                        (h.homeTitle.layoutParams as LinearLayout.LayoutParams).apply {
+                            width = ViewGroup.LayoutParams.WRAP_CONTENT
+                            weight = 0f
+                        }
+                        h.homeTitle.text = if (r.mine) Ui.starred(m.home) else m.home
+                        h.vsSep.visibility = View.VISIBLE
+                        h.awayTitle.visibility = View.VISIBLE
+                        h.awayTitle.maxWidth = maxTeamW
+                        h.awayTitle.text = m.away
+                        h.spacer.visibility = View.VISIBLE
                     } else {
-                        CrestLoader.load(h.homeCrest, m.leagueLogo)
+                        CrestLoader.load(h.homeCrest, m.homeLogo.ifBlank { m.leagueLogo })
                         CrestLoader.load(h.awayCrest, "")
+                        h.homeTitle.maxWidth = Int.MAX_VALUE
+                        (h.homeTitle.layoutParams as LinearLayout.LayoutParams).apply {
+                            width = 0
+                            weight = 1f
+                        }
+                        h.homeTitle.text = if (r.mine) Ui.starred(m.home) else m.home
+                        h.vsSep.visibility = View.GONE
+                        h.awayTitle.visibility = View.GONE
+                        h.spacer.visibility = View.GONE
                     }
-                    h.title.text = if (r.mine) Ui.starred(m.title) else m.title
                     if (r.mapped > 0) {
                         h.mappedBadge.visibility = View.VISIBLE
                         h.mappedBadge.text = "✓ ${r.mapped}"

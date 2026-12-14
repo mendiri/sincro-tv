@@ -121,7 +121,7 @@ object CrestLoader {
             client.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return null
                 val b = r.body?.bytes() ?: return null
-                if (b.size < 32 || b.size > 512 * 1024) return null
+                if (b.size < 32 || b.size > 1536 * 1024) return null
                 b
             }
         } catch (_: Exception) {
