@@ -36,8 +36,9 @@ object CrestLoader {
     }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -65,7 +66,7 @@ object CrestLoader {
         runCatching { mem.evictAll() }
     }
 
-    /** Carga un escudo de forma asíncrona en [view], ocultándola si la URL está vacía o falla. */
+    /** Carga un escudo de forma asíncrona en [view], con 1 reintento automático si falló durante el arranque de VPN. */
     fun load(view: ImageView, url: String?) {
         val clean = url?.trim().orEmpty()
         view.tag = clean
@@ -82,14 +83,26 @@ object CrestLoader {
         view.setImageDrawable(null)
         view.visibility = View.GONE
         val appCtx = view.context.applicationContext
+        enqueueFetch(appCtx, view, clean, attempt = 0)
+    }
+
+    private fun enqueueFetch(appCtx: Context, view: ImageView, clean: String, attempt: Int) {
         pool.execute {
-            val bmp = fetchBitmap(appCtx, clean) ?: return@execute
-            mem.put(clean, bmp)
-            main.post {
-                if (view.tag == clean) {
-                    view.setImageBitmap(bmp)
-                    view.visibility = View.VISIBLE
+            val bmp = fetchBitmap(appCtx, clean)
+            if (bmp != null) {
+                mem.put(clean, bmp)
+                main.post {
+                    if (view.tag == clean) {
+                        view.setImageBitmap(bmp)
+                        view.visibility = View.VISIBLE
+                    }
                 }
+            } else if (attempt == 0) {
+                main.postDelayed({
+                    if (view.tag == clean && mem.get(clean) == null) {
+                        enqueueFetch(appCtx, view, clean, attempt = 1)
+                    }
+                }, 1800L)
             }
         }
     }
@@ -103,7 +116,7 @@ object CrestLoader {
         val bytes = try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 11; AFTKA) AppleWebKit/537.36")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 11; AFTKA) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
                 .build()
             client.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return null

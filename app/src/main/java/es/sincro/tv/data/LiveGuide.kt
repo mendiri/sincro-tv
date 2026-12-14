@@ -94,15 +94,13 @@ object LiveGuide {
         val es = SimpleDateFormat("dd/MM/yyyy", Locale.US).apply { timeZone = tz }
         val tomorrow = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
         val pages = Executors.newFixedThreadPool(6)
-        val days = Executors.newFixedThreadPool(3)
+        val days = Executors.newFixedThreadPool(2)
         try {
             val today = days.submit<List<Match>> { day(want, es.format(now.time), null, tz, pages) }
             val next = days.submit<List<Match>> { day(want, es.format(tomorrow.time), iso.format(tomorrow.time), tz, pages) }
-            val logosJob = days.submit<Map<String, String>> { Schedule.fetchTeamLogosCached() }
             val out = today.get() + runCatching { next.get() }.getOrDefault(emptyList())
             if (out.isEmpty()) throw IOException("No he podido leer la programación de Live Guide (puede que la web haya cambiado)")
-            val logos = runCatching { logosJob.get(2, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyMap())
-            return Schedule.upcoming(Schedule.enrichLogos(out, logos), now)
+            return Schedule.upcoming(out, now)
         } catch (e: java.util.concurrent.ExecutionException) {
             throw (e.cause as? Exception) ?: e
         } finally {

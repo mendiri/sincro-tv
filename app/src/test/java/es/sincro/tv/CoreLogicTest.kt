@@ -11,6 +11,7 @@ import es.sincro.tv.data.Names
 import es.sincro.tv.data.Playlist
 import es.sincro.tv.data.Schedule
 import es.sincro.tv.data.Stations
+import es.sincro.tv.data.TeamLogos
 import es.sincro.tv.data.Xtream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -214,5 +215,26 @@ class CoreLogicTest {
         """.trimIndent()
         val parsed = LiveGuide.parse(stgHtml, "11/12/2026")
         assertEquals("https://img2.sport-tv-guide.live/images/leaguem-f1-10.png", parsed.first().leagueLogo)
+    }
+
+    @Test
+    fun teamLogosEspnYAliasBilingues() {
+        val espnSample = """
+            {"sports":[{"leagues":[{"teams":[
+              {"team":{"displayName":"Celta Vigo","shortDisplayName":"Celta","name":"Celta Vigo","location":"Celta Vigo","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/85.png"}]}},
+              {"team":{"displayName":"Atlético Madrid","shortDisplayName":"Atlético","name":"Atlético Madrid","location":"Atlético","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/1068.png"}]}},
+              {"team":{"displayName":"Manchester City","shortDisplayName":"Man City","name":"Manchester City","location":"Manchester City","logos":[{"href":"https://a.espncdn.com/i/teamlogos/soccer/500/382.png"}]}},
+              {"team":{"displayName":"Sacramento Kings","shortDisplayName":"Kings","name":"Kings","location":"Sacramento","logos":[{"href":"https://a.espncdn.com/i/teamlogos/nba/500/sac.png"}]}}
+            ]}]}]}
+        """.trimIndent()
+        val espnMap = TeamLogos.parseEspnTeamsJson(espnSample)
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/85.png&h=64&w=64", TeamLogos.lookup("Celta", espnMap))
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/85.png&h=64&w=64", TeamLogos.lookup("RC Celta de Vigo", espnMap))
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/1068.png&h=64&w=64", TeamLogos.lookup("Atlético de Madrid (F)", espnMap))
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/soccer/500/382.png&h=64&w=64", TeamLogos.lookup("Man City", espnMap))
+        assertEquals("https://a.espncdn.com/combiner/i?img=/i/teamlogos/nba/500/sac.png&h=64&w=64", TeamLogos.lookup("Sacramento Kings", espnMap))
+
+        val ftvFast = TeamLogos.parseFutbolEnLaTvFast(loadRes("futbolenlatv.html"))
+        assertTrue("La extracción regex de futbolenlatv debe sacar decenas de escudos", ftvFast.size >= 10)
     }
 }

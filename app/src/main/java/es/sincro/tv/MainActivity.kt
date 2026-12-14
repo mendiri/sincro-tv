@@ -33,6 +33,7 @@ import es.sincro.tv.data.Match
 import es.sincro.tv.data.Names
 import es.sincro.tv.data.Schedule
 import es.sincro.tv.data.Stations
+import es.sincro.tv.data.TeamLogos
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
@@ -230,9 +231,10 @@ class MainActivity : Activity() {
                 if (cachedLanIp == null) {
                     cachedLanIp = withContext(Dispatchers.IO) { lanAddress() }
                 }
+                val initialLogos = withContext(Dispatchers.IO) { TeamLogos.loadCached(filesDir) }
                 if (adapter.itemCount == 0 && p.m3u.isNotBlank()) {
                     val cached = withContext(Dispatchers.IO) { GuideCache.load(filesDir) }
-                    cached?.let { showMatches(Schedule.upcoming(it, Clock.local())) }
+                    cached?.let { showMatches(TeamLogos.enrich(Schedule.upcoming(it, Clock.local()), initialLogos)) }
                 }
                 // 0. Sincronización centralizada con Raspberry Pi (si está configurada):
                 //    descarga cambios más recientes antes de cargar la guía y la lista IPTV.
@@ -255,9 +257,12 @@ class MainActivity : Activity() {
                 }
 
                 // 1. Descarga la guía PRIMERO (antes de levantar la VPN WireGuard interna),
-                //    así sport-tv-guide.live recibe tu IP directa y no sufre bloqueos/paginación cortada por la VPN!
+                //    junto al catálogo persistente de escudos (ESPN 64x64 + futbolenlatv regex, caché 24 h).
                 status.text = "Actualizando la guía deportiva…"
                 guideNote = null
+                val logosJob = async(Dispatchers.IO) {
+                    runCatching { TeamLogos.refreshIfStale(filesDir) }.getOrDefault(initialLogos)
+                }
                 val matchesJob = async(Dispatchers.IO) {
                     val first: () -> List<Match> = if (p.guide == "futbolenlatv") Schedule::fetch else LiveGuide::fetch
                     val second: () -> List<Match> = if (p.guide == "futbolenlatv") LiveGuide::fetch else Schedule::fetch
@@ -279,13 +284,30 @@ class MainActivity : Activity() {
                     matchesJob.await()
                 }
 
+                val readyLogos = if (logosJob.isCompleted) runCatching { logosJob.await() }.getOrDefault(initialLogos) else initialLogos
                 matches.getOrNull()?.let { ms ->
-                    showMatches(ms)
-                    if (ms.isNotEmpty()) {
-                        withContext(Dispatchers.IO) { GuideCache.save(filesDir, ms) }
+                    val enriched = TeamLogos.enrich(ms, readyLogos)
+                    showMatches(enriched)
+                    if (enriched.isNotEmpty()) {
+                        withContext(Dispatchers.IO) { GuideCache.save(filesDir, enriched) }
                     }
                 }
                 lastMatches = matches
+
+                // Si el catálogo de escudos seguía descargándose en paralelo (primera vez o caché caducada),
+                // al terminar enriquece suavemente la lista sin bloquear el arranque.
+                if (!logosJob.isCompleted) {
+                    scope.launch {
+                        val freshLogos = runCatching { logosJob.await() }.getOrDefault(emptyMap())
+                        if (freshLogos.isNotEmpty() && lastAll.isNotEmpty() && !isFinishing && !isDestroyed) {
+                            val updated = TeamLogos.enrich(lastAll, freshLogos)
+                            if (updated != lastAll) {
+                                showMatches(updated)
+                                withContext(Dispatchers.IO) { GuideCache.save(filesDir, updated) }
+                            }
+                        }
+                    }
+                }
 
                 // 2. Si tocaba VPN WireGuard local, la levantamos AHORA (ya con la guía en pantalla!)
                 if (useLocalWg && p.networkMode != NetworkMode.DIRECT) {
@@ -298,6 +320,14 @@ class MainActivity : Activity() {
                             startActivityForResult(consent, REQ_VPN)
                             return@launch
                         }
+                    }
+                    // Tras estabilizar la interfaz WireGuard, reintenta los escudos visibles cuyos sockets pudieron cortarse al subir la VPN
+                    if (adapter.itemCount > 0) {
+                        list.postDelayed({
+                            if (!isFinishing && !isDestroyed && adapter.itemCount > 0) {
+                                adapter.notifyItemRangeChanged(0, adapter.itemCount)
+                            }
+                        }, 600L)
                     }
                 }
                 updateNetButtonLabel()
