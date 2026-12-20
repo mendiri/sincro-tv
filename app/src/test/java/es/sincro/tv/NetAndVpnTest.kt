@@ -228,4 +228,21 @@ class NetAndVpnTest {
             server.stop()
         }
     }
+
+    @Test
+    fun webClientUsaProxyDeGluetunYNoFallaSinApp() {
+        val direct = Net.proxyFor(viaProxy = false, proxySpec = "192.168.0.12:8888")
+        assertEquals(java.net.Proxy.NO_PROXY, direct)
+
+        val gluetun = Net.proxyFor(viaProxy = true, proxySpec = "192.168.0.12:8888")
+        assertEquals(java.net.Proxy.Type.HTTP, gluetun.type())
+        val addr = gluetun.address() as java.net.InetSocketAddress
+        assertEquals("192.168.0.12", addr.hostString)
+        assertEquals(8888, addr.port)
+
+        // En entorno de tests sin App.instance no debe lanzar excepción
+        val client = Net.webClient(connectTimeoutSec = 7L, readTimeoutSec = 15L)
+        assertEquals(7_000, client.connectTimeoutMillis)
+        assertEquals(15_000, client.readTimeoutMillis)
+    }
 }

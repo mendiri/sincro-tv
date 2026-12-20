@@ -133,6 +133,14 @@ object Net {
         updateExitInfo(GluetunClient.status(proxyHp, controlOverride, apiKey))
     }
 
+    /** Cliente OkHttp para guía deportiva y directorios web: usa Gluetun si está activo para esquivar bloqueos de Cloudflare/LaLiga. */
+    fun webClient(connectTimeoutSec: Long = 7L, readTimeoutSec: Long = 20L): OkHttpClient =
+        Http.client.newBuilder()
+            .proxy(safeCurrentProxy())
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .build()
+
     /** Cliente OkHttp para descargas de lista IPTV (M3U / API Xtream grandes). */
     fun iptvClient(): OkHttpClient = apiClient ?: run {
         val proxy = currentProxy()
@@ -165,10 +173,16 @@ object Net {
             .also { streamClient = it }
     }
 
-    private fun currentProxy(): Proxy {
-        val hp = if (viaRaspberry) parse(App.instance.prefs.proxy) else null
+    internal fun proxyFor(viaProxy: Boolean, proxySpec: String): Proxy {
+        val hp = if (viaProxy) parse(proxySpec) else null
         return hp?.let { Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(it.first, it.second)) } ?: Proxy.NO_PROXY
     }
+
+    private fun safeCurrentProxy(): Proxy = runCatching {
+        proxyFor(viaRaspberry, App.instance.prefs.proxy)
+    }.getOrDefault(Proxy.NO_PROXY)
+
+    private fun currentProxy(): Proxy = proxyFor(viaRaspberry, App.instance.prefs.proxy)
 
     /** Etiqueta corta de la ruta activa para mostrar en TV y OSD. */
     fun activeRouteLabel(app: App): String {

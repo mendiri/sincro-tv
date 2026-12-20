@@ -1,6 +1,7 @@
 package es.sincro.tv.data
 
 import es.sincro.tv.Http
+import es.sincro.tv.net.Net
 import es.sincro.tv.writeAtomic
 import okhttp3.FormBody
 import okhttp3.Request
@@ -58,6 +59,7 @@ object Stations {
     }
 
     fun download(countries: List<String>): List<Station> {
+        val client = Net.webClient(connectTimeoutSec = 7L, readTimeoutSec = 15L)
         val pool = Executors.newFixedThreadPool(6)
         try {
             val jobs = countries.map { c ->
@@ -65,7 +67,7 @@ object Stations {
                     val body = FormBody.Builder().add("c", c).add("n", countryName(c)).build()
                     val req = Request.Builder().url("$BASE/ajaxdata/selectStations").post(body)
                         .header("User-Agent", Http.WEB_UA).header("X-Requested-With", "XMLHttpRequest").build()
-                    Http.client.newCall(req).execute().use { r -> if (r.isSuccessful) parse(r.body!!.string(), c) else emptyList() }
+                    client.newCall(req).execute().use { r -> if (r.isSuccessful) parse(r.body!!.string(), c) else emptyList() }
                 }
             }
             return jobs.flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }

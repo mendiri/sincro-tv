@@ -3,6 +3,7 @@ package es.sincro.tv.data
 import es.sincro.tv.App
 import es.sincro.tv.Clock
 import es.sincro.tv.Http
+import es.sincro.tv.net.Net
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -85,7 +86,9 @@ object LiveGuide {
         val want = countries.ifEmpty { listOf(SPAIN) }
         if (!Clock.known) {
             runCatching {
-                Http.client.newCall(Request.Builder().url(BASE).head().header("User-Agent", Http.WEB_UA).build()).execute().close()
+                Net.webClient(connectTimeoutSec = 5L, readTimeoutSec = 8L)
+                    .newCall(Request.Builder().url(BASE).head().header("User-Agent", Http.WEB_UA).build())
+                    .execute().close()
             }
         }
         val tz = Clock.localZone()
@@ -123,7 +126,7 @@ object LiveGuide {
             jar.cookies[k] = ck(k, v)
             jar.pinned += k
         }
-        val client = Http.client.newBuilder().cookieJar(jar).build()
+        val client = Net.webClient(connectTimeoutSec = 7L, readTimeoutSec = 20L).newBuilder().cookieJar(jar).build()
 
         fun get(path: String): String = client.newCall(
             Request.Builder().url(BASE + path)

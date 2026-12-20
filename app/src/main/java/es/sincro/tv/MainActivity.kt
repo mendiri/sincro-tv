@@ -257,8 +257,26 @@ class MainActivity : Activity() {
                     return@launch
                 }
 
-                // 1. Descarga la guía PRIMERO (antes de levantar la VPN WireGuard interna),
-                //    junto al catálogo persistente de escudos por deporte (Euroliga/ACB/ESPN/futbolenlatv).
+                // 1. Prepara primero la ruta VPN / Gluetun (mientras ya se ve la guía en caché en pantalla):
+                //    así sport-tv-guide.live (Cloudflare) nunca queda bloqueado por los cortes de LaLiga en operadoras españolas
+                //    y el catálogo de escudos tampoco sufre cortes de socket al levantarse WireGuard.
+                val useLocalWg = p.networkMode == NetworkMode.WIREGUARD || (p.networkMode == NetworkMode.AUTO && p.proxy.isBlank())
+                if (p.networkMode != NetworkMode.DIRECT) {
+                    status.text = if (useLocalWg) "Conectando VPN…" else "Comprobando Gluetun…"
+                }
+                vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
+                if (vpnError?.contains("permiso") == true) {
+                    val consent = VpnService.prepare(this@MainActivity)
+                    if (consent != null) {
+                        loading = false
+                        startActivityForResult(consent, REQ_VPN)
+                        return@launch
+                    }
+                }
+                updateNetButtonLabel()
+                app.startRadio()
+
+                // 2. Descarga la guía deportiva y el catálogo de escudos ya sobre la VPN/Gluetun activa
                 status.text = "Actualizando la guía deportiva…"
                 guideNote = null
                 val hasMissingCrests = lastAll.any { it.away.isNotBlank() && (it.homeLogo.isBlank() || it.awayLogo.isBlank()) }
@@ -274,19 +292,7 @@ class MainActivity : Activity() {
                     }
                 }
 
-                // Si usamos Gluetun (no cambia la interfaz de red del Fire TV), podemos preparar red y lista en paralelo
-                val useLocalWg = p.networkMode == NetworkMode.WIREGUARD || (p.networkMode == NetworkMode.AUTO && p.proxy.isBlank())
-                val matches = if (useLocalWg) {
-                    matchesJob.await()
-                } else {
-                    if (p.networkMode != NetworkMode.DIRECT) {
-                        vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
-                    } else {
-                        withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
-                    }
-                    matchesJob.await()
-                }
-
+                val matches = matchesJob.await()
                 val readyLogos = if (logosJob.isCompleted) runCatching { logosJob.await() }.getOrDefault(initialLogos) else initialLogos
                 matches.getOrNull()?.let { ms ->
                     val enriched = TeamLogos.enrich(ms, readyLogos)
@@ -311,47 +317,6 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-
-                // 2. Si tocaba VPN WireGuard local, la levantamos AHORA (ya con la guía en pantalla!)
-                if (useLocalWg && p.networkMode != NetworkMode.DIRECT) {
-                    status.text = statusLine(matches, null) + "   ·   Conectando VPN…"
-                    vpnError = withContext(Dispatchers.IO) { Net.prepare(app, forceCheck = true) }
-                    if (vpnError?.contains("permiso") == true) {
-                        val consent = VpnService.prepare(this@MainActivity)
-                        if (consent != null) {
-                            loading = false
-                            startActivityForResult(consent, REQ_VPN)
-                            return@launch
-                        }
-                    }
-                    // Si levantar WireGuard cortó alguna descarga del catálogo de escudos (ej. futbolenlatv/Euroliga),
-                    // completamos el catálogo ya sobre el túnel estabilizado y re-enriquecemos la guía.
-                    scope.launch {
-                        runCatching { logosJob.await() }
-                        if (!TeamLogos.isComplete(filesDir) && !isFinishing && !isDestroyed) {
-                            val recovered = withContext(Dispatchers.IO) {
-                                runCatching { TeamLogos.refreshIfStale(filesDir, force = true) }.getOrDefault(TeamLogos.Catalog())
-                            }
-                            if (recovered.isNotEmpty && lastAll.isNotEmpty() && !isFinishing && !isDestroyed) {
-                                val updated = TeamLogos.enrich(lastAll, recovered, replaceExisting = true)
-                                if (updated != lastAll) {
-                                    showMatches(updated)
-                                    withContext(Dispatchers.IO) { GuideCache.save(filesDir, updated) }
-                                }
-                            }
-                        }
-                    }
-                    // Tras estabilizar la interfaz WireGuard, reintenta los escudos visibles cuyos sockets pudieron cortarse al subir la VPN
-                    if (adapter.itemCount > 0) {
-                        list.postDelayed({
-                            if (!isFinishing && !isDestroyed && adapter.itemCount > 0) {
-                                adapter.notifyItemRangeChanged(0, adapter.itemCount)
-                            }
-                        }, 600L)
-                    }
-                }
-                updateNetButtonLabel()
-                app.startRadio()
 
                 // 3. Cargar / actualizar lista IPTV sobre la ruta VPN/Gluetun ya lista
                 lastPlaylist = null
@@ -702,6 +667,9 @@ class MainActivity : Activity() {
             updateNetButtonLabel()
             lastMatches?.let { status.text = statusLine(it, lastPlaylist) }
             TvDialogs.showMessage(this@MainActivity, "Red / VPN", result)
+            if ((guideNote != null || lastAll.isEmpty()) && !loading && !isFinishing && !isDestroyed) {
+                loadAll(force = false)
+            }
         }
     }
 
