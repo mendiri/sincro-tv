@@ -119,6 +119,12 @@
       </select>
       <label for="ambientVolume">Volumen del ambiente estadio (%): <span id="ambVal">18</span>%</label>
       <input id="ambientVolume" type="range" min="5" max="50" value="18">
+      <label for="audioCompressor">Nivelador de voz / compresor (evita subidas al gritar gol)</label>
+      <select id="audioCompressor">
+        <option value="off">Apagado (volumen original)</option>
+        <option value="balanced">Suave (deportes · sube diálogos y suaviza gritos)</option>
+        <option value="night">Fuerte (modo noche · volumen muy estable)</option>
+      </select>
       <label class="chk"><input type="checkbox" id="autoAdjust"> Reajustar la radio automáticamente si la imagen se congela o reconecta</label>
     </div>
 
@@ -258,6 +264,7 @@ async function load() {
   $('audioMixMode').value = cfg.audioMixMode || 'radio';
   $('ambientVolume').value = cfg.ambientVolume || 18;
   $('ambVal').textContent = cfg.ambientVolume || 18;
+  $('audioCompressor').value = cfg.audioCompressor || 'off';
   $('autoAdjust').checked = !!cfg.autoAdjust;
   $('radioName').value = cfg.radioName || '';
   $('radioUrl').value = cfg.radioUrl || '';
@@ -436,6 +443,7 @@ $('f').addEventListener('submit', async e => {
     showStats: $('showStats').checked,
     audioMixMode: $('audioMixMode').value,
     ambientVolume: Number($('ambientVolume').value),
+    audioCompressor: $('audioCompressor').value,
     autoAdjust: $('autoAdjust').checked,
     radioName: $('radioName').value,
     radioUrl: $('radioUrl').value,

@@ -64,6 +64,22 @@ enum class AudioMixMode(val id: String, val label: String, val tvVolume: Float, 
     }
 }
 
+enum class AudioCompressorMode(val id: String, val label: String, val shortLabel: String) {
+    OFF("off", "Apagado (original)", "OFF"),
+    BALANCED("balanced", "Suave (deportes)", "Suave"),
+    NIGHT("night", "Fuerte (modo noche)", "Fuerte");
+
+    fun next(): AudioCompressorMode = when (this) {
+        OFF -> BALANCED
+        BALANCED -> NIGHT
+        NIGHT -> OFF
+    }
+
+    companion object {
+        fun fromId(id: String?): AudioCompressorMode = values().firstOrNull { it.id == id } ?: OFF
+    }
+}
+
 data class RadioPreset(val id: String, val name: String, val url: String) {
     companion object {
         val BUILTIN = listOf(
@@ -172,6 +188,10 @@ class Prefs(ctx: Context, private val db: SincroDb) {
     var ambientVolume: Float
         get() = sp.getFloat("ambientVolume", 0.18f).coerceIn(0.05f, 0.5f)
         set(v) = sp.edit().putFloat("ambientVolume", v.coerceIn(0.05f, 0.5f)).apply()
+
+    var audioCompressor: AudioCompressorMode
+        get() = AudioCompressorMode.fromId(str("audioCompressor", AudioCompressorMode.OFF.id))
+        set(v) = put("audioCompressor", v.id)
 
     /** Modo de red v2: AUTO, GLUETUN, WIREGUARD, DIRECT */
     var networkMode: NetworkMode
@@ -432,6 +452,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
             .put("radioOn", radioOn)
             .put("audioMixMode", audioMixMode.id)
             .put("ambientVolume", ambientVolume.toDouble())
+            .put("audioCompressor", audioCompressor.id)
             .put("autoAdjust", autoAdjust)
             .put("team", team)
             .put("leagues", leagues)
@@ -485,6 +506,7 @@ class Prefs(ctx: Context, private val db: SincroDb) {
         if (has("audioMixMode")) audioMixMode = AudioMixMode.fromId(c.optString("audioMixMode"))
         else if (has("radioOn")) radioOn = c.optBoolean("radioOn", radioOn)
         if (has("ambientVolume")) ambientVolume = c.optDouble("ambientVolume", 0.18).toFloat()
+        if (has("audioCompressor")) audioCompressor = AudioCompressorMode.fromId(c.optString("audioCompressor"))
         if (has("autoAdjust")) autoAdjust = c.optBoolean("autoAdjust", autoAdjust)
         if (has("team")) team = c.optString("team")
         if (has("leagues")) leagues = c.optString("leagues")

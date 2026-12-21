@@ -1,5 +1,6 @@
 package es.sincro.tv.player
 
+import es.sincro.tv.AudioCompressorMode
 import es.sincro.tv.AudioMixMode
 import es.sincro.tv.BufferProfile
 import es.sincro.tv.data.Channel
@@ -56,6 +57,7 @@ object PlayerStateBus {
         val delaySec: Float = 30f,
         val historySec: Float = 0f,
         val audioMix: AudioMixMode = AudioMixMode.RADIO_ONLY,
+        val audioCompressor: AudioCompressorMode = AudioCompressorMode.OFF,
         val bufferProfile: BufferProfile = BufferProfile.BALANCED,
         val autoFrameRate: Boolean = true,
         val showStats: Boolean = false,
@@ -88,6 +90,8 @@ object PlayerStateBus {
                 .put("history", historySec.toDouble())
                 .put("audioMix", audioMix.id)
                 .put("audioMixLabel", audioMix.label)
+                .put("audioCompressor", audioCompressor.id)
+                .put("audioCompressorLabel", audioCompressor.label)
                 .put("bufferProfile", bufferProfile.id)
                 .put("afr", autoFrameRate)
                 .put("showStats", showStats)
@@ -102,6 +106,7 @@ object PlayerStateBus {
         fun setDelayExact(sec: Float)
         fun syncTap()
         fun setAudioMix(mode: AudioMixMode)
+        fun setAudioCompressor(mode: AudioCompressorMode)
         fun selectChannel(index: Int)
         fun selectAudioTrack(trackId: String)
         fun switchRadio(name: String, url: String)

@@ -16,16 +16,18 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import es.sincro.tv.AudioCompressorMode
 
 /**
  * Reproductor de radio de fondo v2.0:
  * - Graba continuamente en buffer directo off-heap.
  * - Ante microcortes de red reconecta SIN perder el colchón de retardo acumulado.
- * - Soporta volumen continuo y cambio limpio de emisora en directo.
+ * - Soporta volumen continuo, nivelador/compresor de voz en caliente y cambio limpio de emisora.
  */
 @OptIn(UnstableApi::class)
 class RadioPlayer(private val ctx: Context) {
     private val delay = DelayAudioProcessor(enableCrossfade = true)
+    private val compressor = VoiceCompressorProcessor()
     private var player: ExoPlayer? = null
     private val ui = Handler(Looper.getMainLooper())
 
@@ -71,7 +73,7 @@ class RadioPlayer(private val ctx: Context) {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink = DefaultAudioSink.Builder(context)
-                .setAudioProcessors(arrayOf<AudioProcessor>(delay))
+                .setAudioProcessors(arrayOf<AudioProcessor>(delay, compressor))
                 .build()
         }.setEnableDecoderFallback(true)
 
@@ -127,6 +129,10 @@ class RadioPlayer(private val ctx: Context) {
 
     fun setDelay(sec: Float) {
         delay.delayMs = (sec * 1000).toLong().coerceAtLeast(0L)
+    }
+
+    fun setCompressor(mode: AudioCompressorMode) {
+        compressor.mode = mode
     }
 
     fun historySeconds(): Float = delay.historySeconds()

@@ -1,6 +1,7 @@
 package es.sincro.tv.web
 
 import es.sincro.tv.App
+import es.sincro.tv.AudioCompressorMode
 import es.sincro.tv.AudioMixMode
 import es.sincro.tv.BufferProfile
 import es.sincro.tv.Http
@@ -431,6 +432,16 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
                 if (ctrl != null) ctrl.setAudioMix(m) else app.prefs.audioMixMode = m
                 app.scheduleSyncPush()
             }
+            "audioCompressor" -> {
+                val cm = AudioCompressorMode.fromId(o.optString("value"))
+                if (ctrl != null) {
+                    ctrl.setAudioCompressor(cm)
+                } else {
+                    app.prefs.audioCompressor = cm
+                    app.radio.setCompressor(cm)
+                    app.scheduleSyncPush()
+                }
+            }
             "channel" -> ctrl?.selectChannel(o.optInt("index", 0))
             "audioTrack" -> ctrl?.selectAudioTrack(o.optString("id"))
             "radio" -> {
@@ -498,6 +509,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             .put("showStats", p.showStats)
             .put("audioMixMode", p.audioMixMode.id)
             .put("ambientVolume", (p.ambientVolume * 100).toInt())
+            .put("audioCompressor", p.audioCompressor.id)
             .put("autoAdjust", p.autoAdjust)
             .put("delay", p.delay.toDouble())
             .put("radioName", p.radioName)
@@ -581,6 +593,12 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
         if (o.has("showStats")) p.showStats = o.optBoolean("showStats", false)
         if (o.has("audioMixMode")) p.audioMixMode = AudioMixMode.fromId(o.optString("audioMixMode"))
         if (o.has("ambientVolume")) p.ambientVolume = (o.optInt("ambientVolume", 18) / 100f)
+        if (o.has("audioCompressor")) {
+            val cm = AudioCompressorMode.fromId(o.optString("audioCompressor"))
+            p.audioCompressor = cm
+            app.radio.setCompressor(cm)
+            PlayerStateBus.controller?.setAudioCompressor(cm)
+        }
         if (o.has("autoAdjust")) p.autoAdjust = o.optBoolean("autoAdjust", true)
         if (o.has("requirePinForSecrets")) p.requirePinForSecrets = o.optBoolean("requirePinForSecrets", true)
 

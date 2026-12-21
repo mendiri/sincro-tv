@@ -5,11 +5,14 @@ import android.content.Context
 import android.os.Build
 import android.view.Display
 import androidx.annotation.OptIn
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -23,6 +26,7 @@ import kotlin.math.abs
  * - LoadControl configurable para absorber bajones de VPN/Gluetun sin tirones.
  * - Evita FLAG_ALLOW_NON_IDR_KEYFRAMES (causa congelación tras el primer fotograma en Fire TV Stick 4K AFTMM / Fire OS 6).
  * - Selector opcional de decodificador de vídeo por software y fallback automático si el hardware se bloquea.
+ * - Compresor/limitador dinámico de voz opcional en la pista de audio de TV (conmutable en caliente).
  * - Auto Frame Rate (50 Hz / 60 Hz) para eliminar el judder en fútbol europeo.
  */
 @OptIn(UnstableApi::class)
@@ -37,6 +41,7 @@ object VideoConfig {
         profile: BufferProfile,
         userAgent: String,
         preferSoftwareVideo: Boolean = false,
+        audioCompressor: VoiceCompressorProcessor? = null,
     ): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -72,7 +77,21 @@ object VideoConfig {
             }
         }
 
-        val renderers = DefaultRenderersFactory(ctx)
+        val renderers = (
+            if (audioCompressor != null) {
+                object : DefaultRenderersFactory(ctx) {
+                    override fun buildAudioSink(
+                        context: Context,
+                        enableFloatOutput: Boolean,
+                        enableAudioTrackPlaybackParams: Boolean,
+                    ): AudioSink = DefaultAudioSink.Builder(context)
+                        .setAudioProcessors(arrayOf<AudioProcessor>(audioCompressor))
+                        .build()
+                }
+            } else {
+                DefaultRenderersFactory(ctx)
+            }
+            )
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(codecSelector)
 

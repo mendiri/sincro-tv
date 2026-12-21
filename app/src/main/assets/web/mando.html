@@ -45,6 +45,12 @@
       <button data-mix="ambient" onclick="cmd('audioMix',{value:'ambient'})">Radio + estadio</button>
       <button data-mix="tv" onclick="cmd('audioMix',{value:'tv'})">Solo tele</button>
     </div>
+    <div class="hint" style="margin-top:6px">🎚 Nivelador de voz (evita gritos y picos):</div>
+    <div class="row" id="compRow">
+      <button data-comp="off" onclick="cmd('audioCompressor',{value:'off'})">Apagado</button>
+      <button data-comp="balanced" onclick="cmd('audioCompressor',{value:'balanced'})">Suave</button>
+      <button data-comp="night" onclick="cmd('audioCompressor',{value:'night'})">Fuerte</button>
+    </div>
   </div>
 
   <div class="card" id="trCard" style="display:none">
@@ -223,6 +229,7 @@ function paint(s) {
   $('syncBtn').textContent = s.syncWaiting ? 'PULSA AHORA CUANDO LO VEAS EN LA TELE' : 'Sincronizar (1º al oír · 2º al ver)';
 
   document.querySelectorAll('#mixRow button').forEach(b => b.classList.toggle('on', b.dataset.mix === s.audioMix));
+  document.querySelectorAll('#compRow button').forEach(b => b.classList.toggle('on', b.dataset.comp === (s.audioCompressor || 'off')));
   document.querySelectorAll('#bufRow button').forEach(b => b.classList.toggle('on', b.dataset.buf === s.bufferProfile));
   $('afrBtn').classList.toggle('on', !!s.afr);
   $('afrBtn').textContent = 'AFR 50/60 Hz: ' + (s.afr ? 'ON' : 'OFF');

@@ -51,6 +51,7 @@ class App : Application() {
     fun startRadio() {
         if (prefs.audioMixMode != AudioMixMode.TV_ONLY && prefs.radioUrl.isNotBlank()) {
             radio.setDelay(prefs.delay)
+            radio.setCompressor(prefs.audioCompressor)
             radio.start(prefs.radioUrl, Http.UA)
         }
     }

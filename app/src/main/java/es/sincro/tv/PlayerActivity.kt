@@ -35,7 +35,13 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import es.sincro.tv.data.AutoAssign
 import es.sincro.tv.data.Channel
+import es.sincro.tv.data.Countries
+import es.sincro.tv.data.LiveGuide
+import es.sincro.tv.data.Match
+import es.sincro.tv.data.Names
+import es.sincro.tv.data.Stations
 import es.sincro.tv.net.GluetunClient
 import es.sincro.tv.net.Net
 import es.sincro.tv.net.ProtonCatalog
@@ -43,6 +49,7 @@ import es.sincro.tv.player.DelayAudioProcessor
 import es.sincro.tv.player.PlayerStateBus
 import es.sincro.tv.player.StreamWatchdog
 import es.sincro.tv.player.VideoConfig
+import es.sincro.tv.player.VoiceCompressorProcessor
 import es.sincro.tv.ui.CrestLoader
 import es.sincro.tv.ui.TvDialogs
 import es.sincro.tv.ui.Ui
@@ -59,8 +66,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
@@ -104,11 +114,15 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
 
     private var video: ExoPlayer? = null
     private var streamUserAgent: String = Http.UA
+    private val tvCompressor = VoiceCompressorProcessor()
 
     private lateinit var title: String
     private var chans = listOf<Channel>()
     private var sites = listOf<String>()
     private var siteNames = listOf<String>()
+    private var eventUrl: String = ""
+    private var eventChannels = listOf<String>()
+    private var eventChannelIds = listOf<String>()
     private var chIdx = 0
     private var autoPicked = false
 
@@ -147,9 +161,10 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        app.playlist.trimMemory()
         CrestLoader.trimMemory()
         forceSoftwareVideo = prefs.softwareVideoDecoder
+        tvCompressor.mode = prefs.audioCompressor
+        app.radio.setCompressor(prefs.audioCompressor)
 
         title = intent.getStringExtra("title").orEmpty()
         val urls = intent.getStringArrayListExtra("urls").orEmpty()
@@ -158,8 +173,12 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         chans = urls.indices.map { Channel(names.getOrElse(it) { "" }, groups.getOrElse(it) { "" }, urls[it]) }
         sites = intent.getStringArrayListExtra("sites").orEmpty()
         siteNames = intent.getStringArrayListExtra("siteNames") ?: sites
+        eventUrl = intent.getStringExtra("eventUrl").orEmpty()
+        eventChannels = intent.getStringArrayListExtra("eventChannels").orEmpty()
+        eventChannelIds = intent.getStringArrayListExtra("eventChannelIds").orEmpty()
         autoPicked = intent.getBooleanExtra("auto", false)
         candidates = VideoConfig.variantsOf(chans.firstOrNull()?.url.orEmpty(), prefs.preferredStreamExt)
+        if (eventUrl.isBlank()) app.playlist.trimMemory()
 
         buildUi()
         PlayerStateBus.controller = this
@@ -183,6 +202,9 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             if (released || finishingFast || isFinishing || isDestroyed) return@launch
             startVideo()
             applyAudioMix()
+            if (eventUrl.isNotBlank() && chans.size < 45) {
+                startBackgroundBackupEnrichment()
+            }
         }
     }
 
@@ -341,6 +363,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             prefs.bufferProfile,
             streamUserAgent,
             preferSoftwareVideo = forceSoftwareVideo,
+            audioCompressor = tvCompressor,
         )
         video = player
         playerView.player = player
@@ -640,6 +663,114 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         showOverlay(interactive = false)
     }
 
+    /**
+     * En segundo plano (una vez arrancado el vídeo principal), consulta la ficha mundial del evento
+     * en Live Guide y añade hasta 50 streams internacionales de respaldo sin ralentizar la apertura.
+     */
+    private fun startBackgroundBackupEnrichment() {
+        val url = eventUrl
+        if (url.isBlank()) return
+        scope.launch {
+            delay(1_400L)
+            if (released || finishingFast || isFinishing || isDestroyed) return@launch
+            try {
+                val baseMatch = Match(
+                    date = "",
+                    time = "",
+                    competition = "",
+                    home = title,
+                    away = "",
+                    channels = eventChannels,
+                    channelIds = eventChannelIds,
+                    eventUrl = url,
+                )
+                val fetched = withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(5_000L) { LiveGuide.fetchEventStations(url) }.orEmpty()
+                }
+                if (released || finishingFast || fetched.isEmpty()) return@launch
+                val countries = withContext(Dispatchers.IO) { Stations.countryIndex(filesDir) }
+                val idIndex = withContext(Dispatchers.IO) { Stations.idIndex(filesDir) }
+                val merged = LiveGuide.mergeEventStations(baseMatch, fetched, idIndex, countries)
+                val existingUrls = chans.mapTo(HashSet()) { it.url }
+
+                data class Extra(val ch: Channel, val site: String, val siteName: String, val prio: Int, val q: Double)
+                val extras = withContext(Dispatchers.Default) {
+                    val found = ArrayList<Extra>()
+                    val seen = HashSet<String>(existingUrls)
+                    val userCountries = prefs.countries.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                    val unmapped = ArrayList<Triple<Int, String, Int>>()
+
+                    // 1) Canales asignados en países adicionales del evento
+                    for ((i, name) in merged.channels.withIndex()) {
+                        if (released || finishingFast) break
+                        val ref = merged.refs[i]
+                        val country = countries[ref] ?: Countries.ofStationName(name)
+                        val mapped = prefs.mappings(ref)
+                        if (mapped.isNotEmpty()) {
+                            for (ch in mapped) {
+                                if (seen.add(ch.url)) {
+                                    val es = country == "16" || Countries.channelIs(ch.name, ch.group, "16") == true
+                                    found += Extra(ch, ref, name, if (es) 5 else 4, Names.quality(ch.name, ch.group))
+                                }
+                            }
+                        } else {
+                            val prio = when {
+                                country == "16" -> 3
+                                country != null && country in userCountries -> 2
+                                country in BACKUP_COUNTRIES -> 1
+                                else -> 0
+                            }
+                            unmapped += Triple(i, name, prio)
+                        }
+                    }
+
+                    // 2) Respaldos automáticos claros del catálogo IPTV (solo si la lista ya está cargada)
+                    val remainingCap = (50 - existingUrls.size - found.size).coerceAtLeast(0)
+                    if (remainingCap > 0 && unmapped.isNotEmpty() && !app.playlist.isEmpty()) {
+                        val idx = app.playlist.index()
+                        val tagRx = Regex("""\s*\[[^\]]+\]\s*$""")
+                        var addedTotal = 0
+                        for ((i, name, prio) in unmapped.sortedByDescending { it.third }.take(24)) {
+                            if (released || finishingFast || addedTotal >= remainingCap) break
+                            yield()
+                            val ref = merged.refs[i]
+                            val country = countries[ref] ?: Countries.ofStationName(name)
+                            val query = name.replace(tagRx, "").trim()
+                            val clear = AutoAssign.clearMatches(idx, query, country)
+                            var perSt = 0
+                            val limit = if (prio >= 2) 4 else 3
+                            for (ch in clear) {
+                                if (seen.add(ch.url)) {
+                                    found += Extra(ch, ref, name, prio, Names.quality(ch.name, ch.group))
+                                    addedTotal++
+                                    if (++perSt >= limit || addedTotal >= remainingCap) break
+                                }
+                            }
+                        }
+                    }
+
+                    found.sortedWith(compareByDescending<Extra> { it.prio }.thenByDescending { it.q })
+                }
+
+                if (released || finishingFast || isFinishing || isDestroyed) return@launch
+                if (extras.isNotEmpty()) {
+                    val curUrls = chans.mapTo(HashSet()) { it.url }
+                    val toAdd = extras.filter { curUrls.add(it.ch.url) }
+                    if (toAdd.isNotEmpty()) {
+                        chans = chans + toAdd.map { it.ch }
+                        sites = sites + toAdd.map { it.site }
+                        siteNames = siteNames + toAdd.map { it.siteName }
+                        if (quickBarActive) updateQuickBarLabels()
+                        if (isDrawerOpen()) rebuildDrawer()
+                    }
+                }
+            } finally {
+                // Libera el índice de 54k canales de RAM una vez obtenidos los respaldos del partido
+                app.playlist.trimMemory()
+            }
+        }
+    }
+
     // ---------- Diálogos rápidos de la barra inferior ----------
 
     private fun showChannelsQuickDialog() {
@@ -760,6 +891,15 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             item("$mark${m.label}") {
                 prefs.audioMixMode = m
                 applyAudioMix()
+                rebuildDrawer()
+            }
+        }
+
+        section("Nivelador de voz (evita picos y gritos)")
+        for (cm in AudioCompressorMode.values()) {
+            val mark = if (prefs.audioCompressor == cm) "✓ " else "   "
+            item("$mark${cm.label}") {
+                applyAudioCompressor(cm)
                 rebuildDrawer()
             }
         }
@@ -1233,12 +1373,21 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         val fps = if (vidFps > 0f) String.format("%.1f fps", vidFps) else "—"
         val hzStr = if (hz > 0f) String.format("%.0f Hz", hz) else "—"
         val br = if (vidBitrateKbps > 0) "${vidBitrateKbps} kbps" else "—"
+        val compTag = if (prefs.audioCompressor != AudioCompressorMode.OFF) " · Nivelador: ${prefs.audioCompressor.shortLabel}" else ""
         return buildString {
-            appendLine("$res · $fps → $hzStr  (AFR ${if (prefs.autoFrameRate) "ON" else "OFF"})")
+            appendLine("$res · $fps → $hzStr  (AFR ${if (prefs.autoFrameRate) "ON" else "OFF"})$compTag")
             appendLine("Códecs: ${vidCodec.ifBlank { "—" }} [$decTag] / ${audCodec.ifBlank { "—" }} (${audioTracks.size} pistas) · $br")
             appendLine("Buffer: ${fmtSec(bufSec)} s (${prefs.bufferProfile.id}) · Frames: $frames · Radio: ${fmtSec(app.radio.historySeconds())} s")
             append("Red: ${Net.activeRouteLabel(app)}")
         }
+    }
+
+    private fun applyAudioCompressor(mode: AudioCompressorMode) {
+        prefs.audioCompressor = mode
+        tvCompressor.mode = mode
+        app.radio.setCompressor(mode)
+        app.scheduleSyncPush()
+        showOverlay("Nivelador de voz: ${mode.label}", long = false, interactive = quickBarActive)
     }
 
     // ---------- Implementación de PlayerStateBus.Controller ----------
@@ -1257,6 +1406,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             delaySec = prefs.delay,
             historySec = app.radio.historySeconds(),
             audioMix = prefs.audioMixMode,
+            audioCompressor = prefs.audioCompressor,
             bufferProfile = prefs.bufferProfile,
             autoFrameRate = prefs.autoFrameRate,
             showStats = prefs.showStats,
@@ -1283,6 +1433,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         applyAudioMix()
         showOverlay("Audio: ${mode.label}")
     }
+    override fun setAudioCompressor(mode: AudioCompressorMode) = runOnUiThread { applyAudioCompressor(mode) }
     override fun selectChannel(index: Int) = runOnUiThread { switchToChannel(index) }
     override fun selectAudioTrack(trackId: String) = runOnUiThread { applyAudioTrackSelection(trackId) }
     override fun switchRadio(name: String, url: String) = runOnUiThread {
@@ -1369,6 +1520,11 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     }
 
     companion object {
+        private val BACKUP_COUNTRIES = setOf(
+            "16", "19", "17", "4", "18", "2", "10", "33", "6", "5", "15",
+            "30", "1", "7", "42", "25", "24", "34", "31", "21", "22", "35", "44", "3",
+        )
+
         fun intent(ctx: Context, ch: Channel, title: String) =
             intent(ctx, listOf(ch), emptyList(), emptyList(), title, false)
 
@@ -1379,6 +1535,9 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             siteNames: List<String>,
             title: String,
             auto: Boolean,
+            eventUrl: String = "",
+            eventChannels: List<String> = emptyList(),
+            eventChannelIds: List<String> = emptyList(),
         ): Intent = Intent(ctx, PlayerActivity::class.java)
             .putStringArrayListExtra("urls", ArrayList(chans.map { it.url }))
             .putStringArrayListExtra("names", ArrayList(chans.map { it.name }))
@@ -1387,5 +1546,8 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             .putStringArrayListExtra("siteNames", ArrayList(siteNames))
             .putExtra("title", title)
             .putExtra("auto", auto)
+            .putExtra("eventUrl", eventUrl)
+            .putStringArrayListExtra("eventChannels", ArrayList(eventChannels))
+            .putStringArrayListExtra("eventChannelIds", ArrayList(eventChannelIds))
     }
 }

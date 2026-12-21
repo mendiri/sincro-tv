@@ -1012,43 +1012,100 @@ class MainActivity : Activity() {
             .take(MAX_EVENT_STREAMS)
     }
 
+    /** Ruta ultrarrápida (<5 ms, 0 red, 0 carga de índice de 54k canales): solo canales ya asignados del partido. */
+    private fun mappedCandidatesFor(m: Match): List<Cand> {
+        val countries = Stations.countryIndex(filesDir)
+        val userCountries = app.prefs.countries.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        val out = ArrayList<Cand>()
+        val seenUrls = HashSet<String>()
+        for ((i, name) in m.channels.withIndex()) {
+            val ref = m.refs[i]
+            val mapped = app.prefs.mappings(ref)
+            if (mapped.isEmpty()) continue
+            val country = countries[ref] ?: Countries.ofStationName(name)
+            val stEs = country == "16"
+            val prefCountry = country != null && country in userCountries
+            for (ch in mapped) {
+                if (seenUrls.add(ch.url)) {
+                    val es = stEs || Countries.channelIs(ch.name, ch.group, "16") == true
+                    out += Cand(ref, name, ch, 10.0, es, prefCountry)
+                }
+            }
+        }
+        return out.sortedWith(
+            compareByDescending<Cand> { it.spanish }
+                .thenByDescending { it.preferredCountry }
+                .thenByDescending { Names.quality(it.ch.name, it.ch.group) },
+        )
+    }
+
     private fun onMatch(m: Match, forceChoose: Boolean) {
         if (forceChoose) { chooseManually(m, true); return }
         if (searching) return
         searching = true
-        val toast = Toast.makeText(this, "Buscando todos los canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
         scope.launch {
             try {
-                // En paralelo: descarga la ficha completa de canales mundiales del partido (máx. 3,5 s, caché 15 min)
-                // y asegura que la lista IPTV esté cargada para poder buscar respaldos de otros países.
-                val fullMatchJob = async(Dispatchers.IO) {
-                    withTimeoutOrNull(3_500L) { enrichMatchWithAllChannels(m) } ?: m
-                }
-                val playlistJob = async(Dispatchers.IO) {
-                    if (app.playlist.isEmpty()) runCatching { app.playlist.ensureLoaded(app.prefs.m3u) }
-                }
-                val fullMatch = fullMatchJob.await()
-                playlistJob.await()
-
-                val cands = withContext(Dispatchers.Default) { candidatesFor(fullMatch) }
-                toast.cancel()
-                val good = cands.filter { it.score >= 0.6 }.take(MAX_EVENT_STREAMS)
-                if (good.isNotEmpty() && good[0].score >= 0.8) {
+                // 1. Vía instantánea (<50 ms): si el partido ya tiene canales asignados, abre el reproductor YA
+                //    y deja que PlayerActivity cargue en segundo plano los 30-50 respaldos internacionales sin bloquear el arranque.
+                val quickMapped = withContext(Dispatchers.IO) { mappedCandidatesFor(m) }
+                if (quickMapped.isNotEmpty()) {
                     startActivity(
                         PlayerActivity.intent(
                             this@MainActivity,
-                            good.map { it.ch },
-                            good.map { it.site },
-                            good.map { it.siteName },
-                            fullMatch.title,
-                            auto = good[0].score < 10.0,
+                            quickMapped.map { it.ch },
+                            quickMapped.map { it.site },
+                            quickMapped.map { it.siteName },
+                            m.title,
+                            auto = false,
+                            eventUrl = m.eventUrl,
+                            eventChannels = m.channels,
+                            eventChannelIds = m.channelIds,
                         ),
                     )
-                } else {
-                    chooseManually(fullMatch, false, cands.firstOrNull()?.let { it.site to it.siteName })
+                    return@launch
+                }
+
+                // 2. Sin asignaciones previas: busca primero en los canales locales del partido (sin esperar red extra)
+                val toast = Toast.makeText(this@MainActivity, "Buscando canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
+                try {
+                    if (app.playlist.isEmpty()) {
+                        withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
+                    }
+                    var fullMatch = m
+                    var cands = withContext(Dispatchers.Default) { candidatesFor(fullMatch) }
+                    // Solo si los canales locales no encontraron nada claro, consulta la ficha mundial del evento
+                    if (cands.none { it.score >= 0.8 } && m.eventUrl.isNotBlank()) {
+                        fullMatch = withContext(Dispatchers.IO) {
+                            withTimeoutOrNull(3_000L) { enrichMatchWithAllChannels(m) } ?: m
+                        }
+                        if (fullMatch !== m) {
+                            cands = withContext(Dispatchers.Default) { candidatesFor(fullMatch) }
+                        }
+                    }
+                    toast.cancel()
+                    val good = cands.filter { it.score >= 0.6 }.take(MAX_EVENT_STREAMS)
+                    if (good.isNotEmpty() && good[0].score >= 0.8) {
+                        startActivity(
+                            PlayerActivity.intent(
+                                this@MainActivity,
+                                good.map { it.ch },
+                                good.map { it.site },
+                                good.map { it.siteName },
+                                fullMatch.title,
+                                auto = good[0].score < 10.0,
+                                eventUrl = fullMatch.eventUrl,
+                                eventChannels = fullMatch.channels,
+                                eventChannelIds = fullMatch.channelIds,
+                            ),
+                        )
+                    } else {
+                        chooseManually(fullMatch, false, cands.firstOrNull()?.let { it.site to it.siteName })
+                    }
+                } catch (e: Throwable) {
+                    toast.cancel()
+                    throw e
                 }
             } catch (e: Throwable) {
-                toast.cancel()
                 Toast.makeText(this@MainActivity, "Error al abrir el evento: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
             } finally {
                 searching = false
