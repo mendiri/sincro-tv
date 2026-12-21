@@ -132,10 +132,36 @@ class CoreLogicTest {
         assertEquals("Europe%2FMadrid", madrid["user_time_zone"])
         assertEquals("0", madrid["time_format_12"])
         assertEquals("16%2C2", madrid["mycountries"])
+        assertEquals("3", madrid["lang"])
+        assertEquals("3", madrid["loc_lang"])
 
         val canary = LiveGuide.buildPinnedCookies(listOf("16"), TimeZone.getTimeZone("Atlantic/Canary"))
         assertEquals("1", canary["user_time_zone_id"])
         assertEquals("Atlantic%2FCanary", canary["user_time_zone"])
+        assertEquals("3", canary["lang"])
+        assertEquals("3", canary["loc_lang"])
+    }
+
+    @Test
+    fun deportesExtranjerosSeNormalizanYCasenConLoQueSigo() {
+        assertEquals("Fútbol", LiveGuide.normalizeSportName("Futebol"))
+        assertEquals("Fútbol", LiveGuide.normalizeSportName("Fußball"))
+        assertEquals("Fútbol", LiveGuide.normalizeSportName("Calcio"))
+        assertEquals("Fútbol", LiveGuide.normalizeSportName("Voetbal"))
+        assertEquals("Baloncesto", LiveGuide.normalizeSportName("Basquetebol"))
+        assertEquals("Baloncesto", LiveGuide.normalizeSportName("Basket"))
+        assertEquals("Baloncesto", LiveGuide.normalizeSportName("Pallacanestro"))
+        assertEquals("Balonmano", LiveGuide.normalizeSportName("Andebol"))
+        assertEquals("Atletismo", LiveGuide.normalizeSportName("Athlétisme"))
+        assertEquals("Tenis", LiveGuide.normalizeSportName("Ténis"))
+
+        val leagues = Follow.parse(Follow.DEFAULT_LEAGUES)
+        val ptFootball = Match("21/12/2026", "21:00", "La Liga EA Sports", "Athletic Bilbao", "Real Betis", listOf("DAZN Laliga"), sport = "Futebol")
+        val ptBasket = Match("22/12/2026", "17:50", "Euroleague", "Besiktas", "Fenerbahce", listOf("beIN Sports 4"), sport = "Basquetebol")
+        val ptHandball = Match("22/12/2026", "20:00", "Champions League", "Barça", "Kiel", listOf("DAZN"), sport = "Andebol")
+        assertTrue("Futebol portugués debe coincidir con Fútbol: LaLiga EA Sports", Follow.followsLeague(leagues, ptFootball))
+        assertTrue("Basquetebol portugués debe coincidir con Baloncesto: Euroleague", Follow.followsLeague(leagues, ptBasket))
+        assertTrue("Andebol portugués debe coincidir con Balonmano: Champions League", Follow.followsLeague(leagues, ptHandball))
     }
 
     @Test

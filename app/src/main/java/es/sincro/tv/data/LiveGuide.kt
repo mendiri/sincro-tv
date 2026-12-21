@@ -54,7 +54,7 @@ object LiveGuide {
     val ALL_COUNTRIES = COUNTRIES.joinToString(",") { it.first }
     private val MADRID = TimeZone.getTimeZone("Europe/Madrid")
 
-    /** Cookies obligatorias que sport-tv-guide.live no debe sobrescribir (evita volver a Europe/London con user_time_zone_id=0). */
+    /** Cookies obligatorias que sport-tv-guide.live no debe sobrescribir (fija idioma español lang=3 y zona horaria local aunque la VPN esté en otro país). */
     fun buildPinnedCookies(countries: List<String>, tz: TimeZone = Clock.localZone()): Map<String, String> {
         val tzId = tz.id.takeIf { it.isNotBlank() && it != "GMT" && it != "UTC" } ?: "Europe/Madrid"
         return linkedMapOf(
@@ -62,6 +62,8 @@ object LiveGuide {
             "user_time_zone" to java.net.URLEncoder.encode(tzId, "UTF-8"),
             "user_time_zone_id" to "1",
             "time_format_12" to "0",
+            "lang" to "3",
+            "loc_lang" to "3",
         )
     }
 
@@ -78,7 +80,9 @@ object LiveGuide {
         val p = App.instance.prefs
         val res = fetch(p.countries.split(',').map { it.trim() }.filter { it.isNotBlank() })
         p.knownSports = (p.knownSports.split(',') + res.map { it.sport })
-            .map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted().joinToString(",")
+            .map { it.trim() }.filter { it.isNotBlank() }
+            .map { normalizeSportName(it) }
+            .distinct().sorted().joinToString(",")
         return res
     }
 
@@ -356,23 +360,53 @@ object LiveGuide {
         return out
     }
 
-    /** Traduce los nombres de deporte al español si la web respondió en inglés por estar conectada una VPN extranjera. */
+    /** Traduce nombres de deporte al español aunque una VPN extranjera (Portugal, Francia, Alemania, Italia, Países Bajos…) devuelva otro idioma. */
     fun normalizeSportName(raw: String): String {
         val s = raw.trim()
         if (s.isBlank()) return "Fútbol"
-        return when (s.lowercase()) {
-            "football", "soccer", "futbol", "fútbol" -> "Fútbol"
-            "basketball", "baloncesto" -> "Baloncesto"
-            "handball", "balonmano" -> "Balonmano"
+        val key = java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+            .replace("ß", "ss")
+            .replace("ł", "l")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return when (key) {
+            "football", "soccer", "futbol", "futebol", "fussball", "calcio", "voetbal",
+            "pilka nozna", "fotboll", "fotball", "fodbold" -> "Fútbol"
+            "basketball", "baloncesto", "basquetebol", "basket", "basket-ball", "basquet",
+            "pallacanestro", "basketbal", "koszykowka", "koripallo" -> "Baloncesto"
+            "handball", "balonmano", "andebol", "pallamano", "handbal",
+            "pilka reczna", "handboll", "handbold" -> "Balonmano"
             "tennis", "tenis" -> "Tenis"
-            "ufc", "mma" -> "MMA"
-            "boxing", "boxeo" -> "Boxeo"
-            "motorsport", "motorsports", "motor", "formula 1", "motogp" -> "Motor"
-            "cycling", "ciclismo" -> "Ciclismo"
-            "volleyball", "voleibol" -> "Voleibol"
-            "ice hockey", "hockey", "hockey sobre hielo" -> "Hockey hielo"
-            "american football", "fútbol americano" -> "Fútbol americano"
-            "baseball", "béisbol" -> "Béisbol"
+            "athletics", "atletismo", "athletisme", "leichtathletik", "atletica",
+            "atletiek", "friidrott", "friidrett" -> "Atletismo"
+            "futsal", "futbol sala", "futebol de salao" -> "Fútbol sala"
+            "american football", "am. football", "futbol americano", "futebol americano",
+            "football americain", "football amer.", "football americano", "am. voetbal" -> "Fútbol americano"
+            "ice hockey", "hockey", "hockey hielo", "hockey sobre hielo", "hoquei",
+            "hoquei no gelo", "hockey sur glace", "eishockey", "hockey su ghiaccio",
+            "ijshockey", "ishockey" -> "Hockey hielo"
+            "volleyball", "voleibol", "volley-ball", "volley", "pallavolo",
+            "volleybal", "siatkowka" -> "Voleibol"
+            "cycling", "ciclismo", "cyclisme", "radsport", "wielrennen", "kolarstwo", "cykling" -> "Ciclismo"
+            "boxing", "boxeo", "boxe", "boxen", "pugilato", "boksen", "boks" -> "Boxeo"
+            "ufc", "mma", "artes marciales", "artes marciais", "arts martiaux" -> "MMA"
+            "motorsport", "motorsports", "motor", "formula 1", "motogp", "automobilismo",
+            "desportos motorizados", "sports mecaniques", "motori", "autosport" -> "Motor"
+            "baseball", "beisbol", "beisebol" -> "Béisbol"
+            "rugby", "raguebi", "rugbi" -> "Rugby"
+            "golf", "golfe" -> "Golf"
+            "darts", "dardos", "flechettes", "freccette", "darten" -> "Dardos"
+            "snooker", "billar" -> "Snooker"
+            "alpine ski", "alpine skiing", "esqui alpino", "ski alpin", "sci alpino", "alpineski" -> "Esquí alpino"
+            "swimming", "natacion", "natacao", "natation", "schwimmen", "nuoto", "zwemmen" -> "Natación"
+            "water polo", "waterpolo", "polo aquatico", "pallanuoto" -> "Waterpolo"
+            "padel" -> "Pádel"
+            "badminton" -> "Bádminton"
+            "table tennis", "tenis de mesa", "tennis de table", "tischtennis",
+            "tennistavolo", "tafeltennis" -> "Tenis de mesa"
+            "biathlon", "biatlon", "biatlo" -> "Biatlón"
+            "winter sports", "deportes de invierno", "esportes de inverno", "sports d'hiver" -> "Deportes de invierno"
             else -> s
         }
     }

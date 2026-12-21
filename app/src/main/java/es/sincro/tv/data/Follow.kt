@@ -38,21 +38,20 @@ Tenis: España
 MMA: Ilia Topuria"""
 
     private val ALIAS = mapOf(
-        "spain" to "espana", "espanola" to "espana",
+        "spain" to "espana", "espanola" to "espana", "espanha" to "espana", "espagne" to "espana",
         "euroliga" to "euroleague", "endesa" to "acb",
         "friendly" to "amistoso", "friendlies" to "amistoso", "amistosos" to "amistoso",
+        "amigavel" to "amistoso", "amical" to "amistoso",
         "international" to "internacional", "internacionales" to "internacional",
         "olympic" to "olimpicos", "olympics" to "olimpicos", "olimpico" to "olimpicos", "olimpicas" to "olimpicos",
-        "games" to "juegos", "women" to "fem", "femenino" to "fem", "femenina" to "fem", "w" to "fem",
+        "olympiques" to "olimpicos",
+        "games" to "juegos", "jogos" to "juegos", "jeux" to "juegos",
+        "women" to "fem", "femenino" to "fem", "femenina" to "fem", "feminino" to "fem", "w" to "fem",
         "barca" to "barcelona", "ath" to "athletic", "atletico" to "atletico",
+        "taca" to "copa", "coupe" to "copa",
     )
-    private val STOP = setOf("de", "del", "la", "el", "the", "seleccion", "sel")
+    private val STOP = setOf("de", "del", "la", "el", "the", "seleccion", "sel", "do", "da", "dos", "das", "du", "des")
     private val EXTRA_OK = setOf("fc", "cf", "cd", "sd", "ud", "rc", "rcd", "sad", "club", "real", "uefa", "fifa", "fiba", "ehf", "liga")
-
-    private val SPORT = mapOf(
-        "football" to "futbol", "soccer" to "futbol", "basketball" to "baloncesto", "handball" to "balonmano",
-        "tennis" to "tenis", "ufc" to "mma",
-    )
 
     fun tokens(s: String): Set<String> {
         var t = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
@@ -63,8 +62,8 @@ MMA: Ilia Topuria"""
     }
 
     fun sportKey(s: String): String {
-        val n = Normalizer.normalize(s.lowercase().trim(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
-        return SPORT[n] ?: n
+        val canonical = LiveGuide.normalizeSportName(s)
+        return Normalizer.normalize(canonical.lowercase().trim(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")
     }
 
     fun parse(text: String): List<Entry> = text.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }.mapNotNull { line ->

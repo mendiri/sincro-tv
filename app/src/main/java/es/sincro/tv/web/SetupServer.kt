@@ -464,7 +464,9 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
     private fun buildConfigJson(): JSONObject {
         val p = app.prefs
         val sportsKnown = (p.knownSports.split(',') + p.sports.split(',') + listOf("Fútbol"))
-            .map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted()
+            .map { it.trim() }.filter { it.isNotBlank() }
+            .map { LiveGuide.normalizeSportName(it) }
+            .distinct().sorted()
         val countriesArr = JSONArray()
         LiveGuide.COUNTRIES.forEach { (id, name) -> countriesArr.put(JSONObject().put("id", id).put("name", name)) }
         val presetsArr = JSONArray()
@@ -504,7 +506,7 @@ class SetupServer(port: Int = PORT) : NanoHTTPD(port) {
             .put("onlyTeams", p.onlyTeams)
             .put("leagues", p.leagues)
             .put("team", p.team)
-            .put("sportsSelected", JSONArray(p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }))
+            .put("sportsSelected", JSONArray(p.sports.split(',').map { it.trim() }.filter { it.isNotBlank() }.map { LiveGuide.normalizeSportName(it) }.distinct()))
             .put("sportsKnown", JSONArray(sportsKnown))
             .put("countriesSelected", JSONArray(p.countries.split(',').map { it.trim() }.filter { it.isNotBlank() }))
             .put("countriesAll", countriesArr)
