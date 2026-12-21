@@ -23,25 +23,45 @@ object Stations {
 
     @Volatile private var cachedCountryStamp: Long = -1L
     @Volatile private var cachedCountryMap: Map<String, String?> = emptyMap()
+    @Volatile private var cachedIdMap: Map<Pair<String, String?>, String> = emptyMap()
 
     fun countryIndex(dir: File): Map<String, String?> {
+        ensureIndexLoaded(dir)
+        return cachedCountryMap
+    }
+
+    /** Mapa (nombre normalizado, countryId) → id de estación Live Guide para reutilizar asignaciones existentes. */
+    fun idIndex(dir: File): Map<Pair<String, String?>, String> {
+        ensureIndexLoaded(dir)
+        return cachedIdMap
+    }
+
+    private fun ensureIndexLoaded(dir: File) {
         val f = file(dir)
         val mod = if (f.exists()) f.lastModified() else -1L
-        if (mod > 0 && mod == cachedCountryStamp && cachedCountryMap.isNotEmpty()) return cachedCountryMap
-        return try {
+        if (mod > 0 && mod == cachedCountryStamp && cachedCountryMap.isNotEmpty()) return
+        try {
             val a = JSONObject(f.readText()).getJSONArray("list")
             val m = HashMap<String, String?>(a.length() * 2)
+            val ids = HashMap<Pair<String, String?>, String>(a.length() * 2)
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
                 val st = Station(o.getString("n"), o.getString("c"), "", o.optString("i"))
                 val c = countryOf(st)
-                if (st.id.isNotBlank()) m[st.ref] = c
+                if (st.id.isNotBlank()) {
+                    m[st.ref] = c
+                    val norm = Names.normalize(st.name)
+                    if (norm.isNotBlank()) {
+                        ids.putIfAbsent(norm to c, st.id)
+                        ids.putIfAbsent(norm to null, st.id)
+                    }
+                }
                 m[st.name] = if (m.containsKey(st.name) && m[st.name] != c) null else c
             }
             cachedCountryMap = m
+            cachedIdMap = ids
             cachedCountryStamp = mod
-            m
-        } catch (_: Exception) { emptyMap() }
+        } catch (_: Exception) { }
     }
 
     fun countryOf(st: Station): String? = Countries.ofStationName(st.name) ?: Countries.idOfName(st.country)

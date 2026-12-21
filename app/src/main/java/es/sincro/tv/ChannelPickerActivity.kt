@@ -129,7 +129,8 @@ class ChannelPickerActivity : Activity() {
                         if (ranked == null) {
                             withContext(Dispatchers.Main) { info.text = "Buscando los canales más parecidos…" }
                             val country = Stations.countryIndex(filesDir)[site!!] ?: Countries.ofStationName(siteName!!)
-                            ranked = app.playlist.index().rank(siteName!!, countryId = country).map { it.first }
+                            val query = siteName!!.replace(Regex("""\s*\[[^\]]+\]\s*$"""), "").trim()
+                            ranked = app.playlist.index().rank(query, countryId = country).map { it.first }
                         }
                         ranked.orEmpty().map { Row.Chan(it) } + Row.Action("Ver todas las categorías…") {
                             site = null

@@ -38,7 +38,7 @@ object Countries {
         "26" to (listOf("gr", "gre", "grc") to listOf("greece", "grecia", "hellas", "greek")),
         "27" to (listOf("cy", "cyp") to listOf("cyprus", "chipre")),
         "73" to (listOf("mt", "mlt") to listOf("malta")),
-        "35" to (listOf("tr", "tur") to listOf("turkey", "turkiye", "turquia", "turk", "turkish")),
+        "35" to (listOf("tr", "tur", "tu") to listOf("turkey", "turkiye", "turquia", "turk", "turkish")),
         "37" to (listOf("ru", "rus") to listOf("russia", "rusia", "russian")),
         "41" to (listOf("ua", "ukr") to listOf("ukraine", "ucrania")),
         "47" to (listOf("by", "blr") to listOf("belarus", "bielorrusia")),

@@ -65,6 +65,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.concurrent.thread
@@ -903,7 +904,24 @@ class MainActivity : Activity() {
 
     // ---------- Selección de candidatos y apertura del reproductor ----------
 
-    private class Cand(val site: String, val siteName: String, val ch: Channel, val score: Double, val spanish: Boolean)
+    private class Cand(
+        val site: String,
+        val siteName: String,
+        val ch: Channel,
+        val score: Double,
+        val spanish: Boolean,
+        val preferredCountry: Boolean = false,
+    )
+
+    private fun stripCountryTag(name: String): String =
+        name.replace(Regex("""\s*\[[^\]]+\]\s*$"""), "").trim()
+
+    private fun enrichMatchWithAllChannels(m: Match): Match {
+        if (m.eventUrl.isBlank()) return m
+        val fetched = runCatching { LiveGuide.fetchEventStations(m.eventUrl) }.getOrDefault(emptyList())
+        if (fetched.isEmpty()) return m
+        return LiveGuide.mergeEventStations(m, fetched, Stations.idIndex(filesDir), Stations.countryIndex(filesDir))
+    }
 
     private fun isSpanishCandidate(siteRef: String, siteName: String, ch: Channel?, countries: Map<String, String?>): Boolean {
         val stCountry = countries[siteRef] ?: Countries.ofStationName(siteName)
@@ -914,73 +932,107 @@ class MainActivity : Activity() {
 
     private fun candidatesFor(m: Match): List<Cand> {
         val countries = Stations.countryIndex(filesDir)
+        val userCountries = app.prefs.countries.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
         val out = ArrayList<Cand>()
-        val unmapped = ArrayList<Triple<Int, String, Boolean>>()
+        val seenUrls = HashSet<String>()
+        val unmapped = ArrayList<Triple<Int, String, Int>>()
 
-        // 1. Ruta ultrarrápida: recoge primero los canales ya asignados SIN cargar el índice de 54.000 canales
+        // 1. Ruta prioritaria: recoge TODOS los canales ya asignados (españoles + extranjeros de todos los países del evento)
         for ((i, name) in m.channels.withIndex()) {
             val ref = m.refs[i]
             val mapped = app.prefs.mappings(ref)
-            val stEs = (countries[ref] ?: Countries.ofStationName(name)) == "16"
+            val country = countries[ref] ?: Countries.ofStationName(name)
+            val stEs = country == "16"
+            val prefCountry = country != null && country in userCountries
             if (mapped.isNotEmpty()) {
                 mapped.forEach { ch ->
-                    val es = stEs || Countries.channelIs(ch.name, ch.group, "16") == true
-                    out += Cand(ref, name, ch, 10.0, es)
+                    if (seenUrls.add(ch.url)) {
+                        val es = stEs || Countries.channelIs(ch.name, ch.group, "16") == true
+                        out += Cand(ref, name, ch, 10.0, es, prefCountry)
+                    }
                 }
             } else {
-                unmapped += Triple(i, name, stEs)
+                // Prioridad: 3 = España, 2 = países seleccionados en Ajustes, 1 = Europa/EE.UU. principales, 0 = resto
+                val prio = when {
+                    stEs -> 3
+                    prefCountry -> 2
+                    country in MAJOR_BACKUP_COUNTRIES -> 1
+                    else -> 0
+                }
+                unmapped += Triple(i, name, prio)
             }
-        }
-        if (out.isNotEmpty()) {
-            // Siempre primero las emisiones españolas (manteniendo su mejor calidad), luego el resto
-            return out.distinctBy { it.ch.url }
-                .sortedWith(
-                    compareByDescending<Cand> { it.spanish }
-                        .thenByDescending { Names.quality(it.ch.name, it.ch.group) },
-                )
-                .take(30)
         }
 
-        // 2. Sin asignaciones previas: busca primero en los canales españoles de la guía y luego el resto
-        if (unmapped.isEmpty()) return emptyList()
-        val idx = app.playlist.index()
-        val orderedUnmapped = unmapped.sortedByDescending { it.third }.take(12)
-        for ((i, name, _) in orderedUnmapped) {
-            val ref = m.refs[i]
-            val country = countries[ref] ?: Countries.ofStationName(name)
-            val clear = AutoAssign.clearMatches(idx, name, country)
-            if (clear.isNotEmpty()) {
-                clear.take(6).forEach { ch ->
-                    out += Cand(ref, name, ch, 9.0, isSpanishCandidate(ref, name, ch, countries))
+        // 2. Añade además respaldos automáticos claros (AutoAssign.clearMatches) del resto de emisoras del partido
+        //    para que el usuario disponga de decenas de alternativas internacionales si los principales fallan.
+        if (unmapped.isNotEmpty() && out.size < MAX_EVENT_STREAMS && !app.playlist.isEmpty()) {
+            val idx = app.playlist.index()
+            val orderedUnmapped = unmapped.sortedByDescending { it.third }.take(32)
+            for ((i, name, prio) in orderedUnmapped) {
+                if (out.size >= MAX_EVENT_STREAMS) break
+                val ref = m.refs[i]
+                val country = countries[ref] ?: Countries.ofStationName(name)
+                val queryName = stripCountryTag(name)
+                val clear = AutoAssign.clearMatches(idx, queryName, country)
+                if (clear.isNotEmpty()) {
+                    val limitPerStation = if (prio >= 2) 5 else 3
+                    var added = 0
+                    for (ch in clear) {
+                        if (seenUrls.add(ch.url)) {
+                            out += Cand(ref, name, ch, 9.0, isSpanishCandidate(ref, name, ch, countries), prio >= 2)
+                            if (++added >= limitPerStation || out.size >= MAX_EVENT_STREAMS) break
+                        }
+                    }
                 }
-                continue
             }
-            idx.rank(name, 1, countryId = country).firstOrNull()?.let { (ch, sc) ->
-                out += Cand(ref, name, ch, sc, isSpanishCandidate(ref, name, ch, countries))
+            // Si no hubo ninguna coincidencia clara ni asignada, prueba ranking difuso en las principales emisoras
+            if (out.isEmpty()) {
+                for ((i, name, prio) in orderedUnmapped.take(10)) {
+                    val ref = m.refs[i]
+                    val country = countries[ref] ?: Countries.ofStationName(name)
+                    val queryName = stripCountryTag(name)
+                    idx.rank(queryName, 1, countryId = country).firstOrNull()?.let { (ch, sc) ->
+                        if (seenUrls.add(ch.url)) {
+                            out += Cand(ref, name, ch, sc, isSpanishCandidate(ref, name, ch, countries), prio >= 2)
+                        }
+                    }
+                }
             }
         }
-        return out.distinctBy { it.ch.url }
+
+        return out
             .sortedWith(
-                compareByDescending<Cand> { it.spanish }
+                compareByDescending<Cand> { it.score >= 10.0 && it.spanish }
+                    .thenByDescending { it.score >= 10.0 }
+                    .thenByDescending { it.spanish }
+                    .thenByDescending { it.preferredCountry }
                     .thenByDescending { it.score }
                     .thenByDescending { Names.quality(it.ch.name, it.ch.group) },
             )
-            .take(30)
+            .take(MAX_EVENT_STREAMS)
     }
 
     private fun onMatch(m: Match, forceChoose: Boolean) {
         if (forceChoose) { chooseManually(m, true); return }
         if (searching) return
         searching = true
-        val toast = Toast.makeText(this, "Buscando canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
+        val toast = Toast.makeText(this, "Buscando todos los canales del partido…", Toast.LENGTH_SHORT).also { it.show() }
         scope.launch {
             try {
-                if (app.playlist.isEmpty() && !m.refs.any { app.prefs.hasMapping(it) }) {
-                    withContext(Dispatchers.IO) { runCatching { app.playlist.ensureLoaded(app.prefs.m3u) } }
+                // En paralelo: descarga la ficha completa de canales mundiales del partido (máx. 3,5 s, caché 15 min)
+                // y asegura que la lista IPTV esté cargada para poder buscar respaldos de otros países.
+                val fullMatchJob = async(Dispatchers.IO) {
+                    withTimeoutOrNull(3_500L) { enrichMatchWithAllChannels(m) } ?: m
                 }
-                val cands = withContext(Dispatchers.Default) { candidatesFor(m) }
+                val playlistJob = async(Dispatchers.IO) {
+                    if (app.playlist.isEmpty()) runCatching { app.playlist.ensureLoaded(app.prefs.m3u) }
+                }
+                val fullMatch = fullMatchJob.await()
+                playlistJob.await()
+
+                val cands = withContext(Dispatchers.Default) { candidatesFor(fullMatch) }
                 toast.cancel()
-                val good = cands.filter { it.score >= 0.6 }.take(30)
+                val good = cands.filter { it.score >= 0.6 }.take(MAX_EVENT_STREAMS)
                 if (good.isNotEmpty() && good[0].score >= 0.8) {
                     startActivity(
                         PlayerActivity.intent(
@@ -988,12 +1040,12 @@ class MainActivity : Activity() {
                             good.map { it.ch },
                             good.map { it.site },
                             good.map { it.siteName },
-                            m.title,
+                            fullMatch.title,
                             auto = good[0].score < 10.0,
                         ),
                     )
                 } else {
-                    chooseManually(m, false, cands.firstOrNull()?.let { it.site to it.siteName })
+                    chooseManually(fullMatch, false, cands.firstOrNull()?.let { it.site to it.siteName })
                 }
             } catch (e: Throwable) {
                 toast.cancel()
@@ -1005,13 +1057,39 @@ class MainActivity : Activity() {
     }
 
     private fun chooseManually(m: Match, forceChoose: Boolean, best: Pair<String, String>? = null) {
+        if (best != null && !forceChoose) {
+            openPicker(best.first, best.second, m.title)
+            return
+        }
+        // Si el evento tiene ficha en Live Guide y aún no se ha cargado, trae todos los canales mundiales (~0,4 s)
+        if (m.eventUrl.isNotBlank() && LiveGuide.cachedEventStations(m.eventUrl) == null) {
+            val (dlg, _) = TvDialogs.showProgress(this, "Cargando todos los canales del partido…")
+            scope.launch {
+                val full = withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(4_500L) { enrichMatchWithAllChannels(m) } ?: m
+                }
+                TvDialogs.safeDismiss(dlg)
+                if (!isFinishing && !isDestroyed) showChannelChoicesDialog(full, forceChoose)
+            }
+            return
+        }
+        val enriched = if (m.eventUrl.isNotBlank()) enrichMatchWithAllChannels(m) else m
+        showChannelChoicesDialog(enriched, forceChoose)
+    }
+
+    private fun showChannelChoicesDialog(m: Match, forceChoose: Boolean) {
         val refs = m.refs
         when {
-            best != null && !forceChoose -> openPicker(best.first, best.second, m.title)
             m.channels.isEmpty() -> openPicker(null, null, m.title)
             m.channels.size == 1 && !forceChoose -> openPicker(refs[0], m.channels[0], m.title)
             else -> {
-                val options = m.channels.mapIndexed { i, s ->
+                val countries = Stations.countryIndex(filesDir)
+                val ordered = m.channels.indices.sortedWith(
+                    compareByDescending<Int> { app.prefs.hasMapping(refs[it]) }
+                        .thenByDescending { (countries[refs[it]] ?: Countries.ofStationName(m.channels[it])) == "16" },
+                )
+                val options = ordered.map { i ->
+                    val s = m.channels[i]
                     val mp = app.prefs.mapping(refs[i])
                     TvDialogs.Option(
                         title = s,
@@ -1025,9 +1103,10 @@ class MainActivity : Activity() {
                 }
                 TvDialogs.showList(
                     this,
-                    title = if (forceChoose) "¿Qué canal quieres emparejar?" else "¿Qué canal?",
+                    title = if (forceChoose) "Todos los canales (${options.size})" else "¿Qué canal? (${options.size})",
                     subtitle = m.title,
                     options = options,
+                    widthDp = 620,
                 )
             }
         }
@@ -1311,5 +1390,10 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_VPN = 1
+        private const val MAX_EVENT_STREAMS = 50
+        private val MAJOR_BACKUP_COUNTRIES = setOf(
+            "16", "19", "17", "4", "18", "2", "10", "33", "6", "5", "15",
+            "30", "1", "7", "42", "25", "24", "34", "31", "21", "22", "35", "44", "3",
+        )
     }
 }

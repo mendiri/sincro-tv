@@ -24,7 +24,8 @@ object GuideCache {
                     .put("ci", JSONArray(m.channelIds))
                     .put("hl", m.homeLogo)
                     .put("al", m.awayLogo)
-                    .put("ll", m.leagueLogo),
+                    .put("ll", m.leagueLogo)
+                    .put("u", m.eventUrl),
             )
         }
         try { writeAtomic(file(dir), a.toString()) } catch (_: Exception) { }
@@ -48,6 +49,7 @@ object GuideCache {
                 o.optString("hl", ""),
                 o.optString("al", ""),
                 o.optString("ll", ""),
+                o.optString("u", ""),
             )
         }
     } catch (_: Exception) { null }

@@ -25,6 +25,8 @@ data class Match(
     val awayLogo: String = "",
     /** Logotipo de la competición (URL opcional). */
     val leagueLogo: String = "",
+    /** Ruta relativa de la ficha completa del evento en Live Guide (ej. "/es/event/.../1655719"). */
+    val eventUrl: String = "",
 ) {
     /** Claves de los canales ("#código" o nombre), en el orden de [channels]. */
     val refs get() = channels.mapIndexed { i, n -> refOf(n, channelIds.getOrNull(i)) }

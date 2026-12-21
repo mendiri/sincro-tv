@@ -296,7 +296,9 @@ object LiveGuide {
                 img.attr("title").replace("[]", "").trim() to (Regex("-(\\d+)\\.png").find(src)?.groupValues?.get(1) ?: "")
             }.filter { it.first.isNotBlank() }.distinctBy { refOf(it.first, it.second) }
             val (parts, english) = splitEventTitle(event)
-            val key = a.attr("href").ifBlank { a.attr("data-id") } + "|" + time + "|" + event + (if (english) ENGLISH_MARK else "")
+            val rawHref = a.attr("href").trim()
+            val eventUrl = if (rawHref.startsWith("/")) rawHref else ""
+            val key = rawHref.ifBlank { a.attr("data-id") } + "|" + time + "|" + event + (if (english) ENGLISH_MARK else "")
             out += key to Match(
                 date,
                 time,
@@ -306,6 +308,7 @@ object LiveGuide {
                 stations.map { it.first },
                 normalizeSportName(sport),
                 stations.map { it.second },
+                eventUrl = eventUrl,
             )
         }
         // Nuevo formato de portada (/es): tarjetas .stg-match dentro de section.stg-schedule-group
@@ -343,7 +346,9 @@ object LiveGuide {
                 cleanName to id
             }.distinctBy { refOf(it.first, it.second) }
             val (parts, english) = splitEventTitle(event)
-            val href = link?.attr("href").orEmpty().ifBlank { "/stg" }
+            val rawHref = link?.attr("href").orEmpty().trim()
+            val eventUrl = if (rawHref.startsWith("/")) rawHref else ""
+            val href = rawHref.ifBlank { "/stg" }
             val key = "$href|$time|$event" + (if (english) ENGLISH_MARK else "")
             out += key to Match(
                 matchDate,
@@ -355,9 +360,165 @@ object LiveGuide {
                 normalizeSportName(sport),
                 stations.map { it.second },
                 leagueLogo = leagueLogo,
+                eventUrl = eventUrl,
             )
         }
         return out
+    }
+
+    /** Emisora obtenida de la ficha mundial completa de un evento (`/es/event/...`). */
+    data class EventStation(
+        val name: String,
+        val countryTag: String = "",
+        val countryId: String? = null,
+        val id: String = "",
+    ) {
+        val displayName: String get() = if (countryTag.isNotBlank()) "$name [$countryTag]" else name
+    }
+
+    private const val EVENT_CACHE_TTL_MS = 15 * 60_000L
+    private val eventStationsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<EventStation>>>()
+    private val TAG_SUFFIX_RX = Regex("""\s*\[([^\]]+)\]\s*$""")
+
+    fun cachedEventStations(eventUrl: String): List<EventStation>? {
+        if (eventUrl.isBlank()) return null
+        val entry = eventStationsCache[eventUrl] ?: return null
+        return if (System.currentTimeMillis() - entry.first <= EVENT_CACHE_TTL_MS) entry.second else null
+    }
+
+    /** Descarga bajo demanda (<0,5 s) TODOS los canales de todos los países que emiten un evento en Live Guide. */
+    fun fetchEventStations(eventUrl: String): List<EventStation> {
+        val path = eventUrl.trim()
+        if (path.isBlank() || !path.startsWith("/")) return emptyList()
+        cachedEventStations(path)?.let { return it }
+        val url = BASE + path
+        val cookieHeader = buildPinnedCookies(COUNTRIES.map { it.first })
+            .entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val html = try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", Http.WEB_UA)
+                .header("Accept-Language", "es-ES,es;q=0.9")
+                .header("Cookie", cookieHeader)
+                .build()
+            Net.webClient(connectTimeoutSec = 5L, readTimeoutSec = 7L).newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return emptyList()
+                r.body?.string().orEmpty()
+            }
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val parsed = parseEventStations(html)
+        if (parsed.isNotEmpty()) {
+            eventStationsCache[path] = System.currentTimeMillis() to parsed
+        }
+        return parsed
+    }
+
+    /** Extrae todas las emisoras (id exacto de `.stg-station` + listado mundial completo de `#pickEventStation`). */
+    fun parseEventStations(html: String): List<EventStation> {
+        val doc = Jsoup.parse(html)
+        val byKey = LinkedHashMap<String, EventStation>()
+
+        fun splitTag(raw: String): Pair<String, String> {
+            val clean = raw.replace("[]", "").trim()
+            val m = TAG_SUFFIX_RX.find(clean)
+            return if (m != null) {
+                clean.substring(0, m.range.first).trim() to m.groupValues[1].trim()
+            } else {
+                clean to ""
+            }
+        }
+
+        fun resolveCountryId(name: String, tag: String): String? {
+            if (tag.isNotBlank()) {
+                Countries.ofStationName("$name [$tag]")?.let { return it }
+                Countries.idOfName(tag)?.let { return it }
+            }
+            return Countries.ofStationName(name)
+        }
+
+        fun addStation(rawLabel: String, id: String) {
+            val (name, tag) = splitTag(rawLabel)
+            if (name.isBlank() || name == "...") return
+            val cid = resolveCountryId(name, tag)
+            val key = "${Names.normalize(name)}|${cid ?: tag.lowercase()}"
+            val existing = byKey[key]
+            if (existing == null) {
+                byKey[key] = EventStation(name = name, countryTag = tag, countryId = cid, id = id)
+            } else if (existing.id.isBlank() && id.isNotBlank()) {
+                byKey[key] = existing.copy(id = id)
+            } else if (existing.countryTag.length > 3 && tag.length in 2..3) {
+                byKey[key] = existing.copy(countryTag = tag)
+            }
+        }
+
+        // 1) Emisoras destacadas con ID exacto en la cabecera de la ficha
+        for (st in doc.select(".stg-match-stations .stg-station")) {
+            val rawTitle = st.attr("title").ifBlank { st.selectFirst("img")?.attr("alt").orEmpty() }
+            val src = st.selectFirst("source")?.attr("srcset").orEmpty()
+                .ifBlank { st.selectFirst("img")?.attr("src").orEmpty() }
+            val id = Regex("-(\\d+)\\.png").find(src)?.groupValues?.get(1) ?: ""
+            addStation(rawTitle.substringBefore("·"), id)
+        }
+        // 2) Listado mundial completo de emisoras (todos los países)
+        for (div in doc.select("[id=pickEventStation]")) {
+            val label = div.text().trim()
+            if (label.isNotBlank()) addStation(label, "")
+        }
+        return byKey.values.toList()
+    }
+
+    private val MULTI_COUNTRY_NETWORKS = setOf(
+        "dazn", "dazn 1", "dazn 2", "eurosport", "eurosport 1", "eurosport 2",
+        "espn", "bein sports", "bein sports 1", "bein sports 2", "bein sports 3",
+        "canal+", "canal+ sport", "sky sports", "premier sports", "premier sports 1",
+        "sportklub 1", "sportklub 2", "viaplay", "setanta sports",
+    )
+
+    /** Combina los canales iniciales del partido con todos los canales mundiales obtenidos de su ficha. */
+    fun mergeEventStations(
+        m: Match,
+        fetched: List<EventStation>,
+        idIndex: Map<Pair<String, String?>, String> = emptyMap(),
+        countryIndex: Map<String, String?> = emptyMap(),
+    ): Match {
+        if (fetched.isEmpty()) return m
+        val names = ArrayList<String>(m.channels.size + fetched.size)
+        val ids = ArrayList<String>(m.channels.size + fetched.size)
+        val seenIds = HashSet<String>()
+        val seenKeys = HashSet<String>()
+        val seenCountryless = HashSet<String>()
+
+        for (i in m.channels.indices) {
+            val nm = m.channels[i]
+            val id = m.channelIds.getOrNull(i).orEmpty()
+            val ref = refOf(nm, id)
+            val clean = nm.replace(TAG_SUFFIX_RX, "").trim()
+            val norm = Names.normalize(clean)
+            val cid = countryIndex[ref] ?: Countries.ofStationName(nm)
+            names += nm
+            ids += id
+            if (id.isNotBlank()) seenIds += id
+            seenKeys += "$norm|${cid.orEmpty()}"
+            if (cid == null) seenCountryless += norm
+        }
+        for (st in fetched) {
+            val norm = Names.normalize(st.name)
+            val resolvedId = st.id.ifBlank {
+                idIndex[norm to st.countryId] ?: idIndex[norm to null].orEmpty()
+            }
+            if (resolvedId.isNotBlank() && resolvedId in seenIds) continue
+            val keyWithCountry = "$norm|${st.countryId.orEmpty()}"
+            if (keyWithCountry in seenKeys) continue
+            if (st.countryId == null && norm in seenCountryless) continue
+            if (norm in seenCountryless && norm !in MULTI_COUNTRY_NETWORKS) continue
+            names += st.displayName
+            ids += resolvedId
+            if (resolvedId.isNotBlank()) seenIds += resolvedId
+            seenKeys += keyWithCountry
+        }
+        return if (names.size == m.channels.size) m else m.copy(channels = names, channelIds = ids)
     }
 
     /** Traduce nombres de deporte al español aunque una VPN extranjera (Portugal, Francia, Alemania, Italia, Países Bajos…) devuelva otro idioma. */

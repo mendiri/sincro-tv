@@ -338,4 +338,63 @@ class CoreLogicTest {
         assertEquals("", TeamLogos.lookupForSport("Paris", "Baloncesto", noBasketCat))
         assertFalse("Real Madrid no debe registrar 'madrid' pelado", espnFootball.containsKey("madrid"))
     }
+
+    @Test
+    fun parseaYCombinaTodosLosCanalesDeLaFichaDelEvento() {
+        val eventHtml = """
+            <div class="stg-match-stations">
+              <span class="stg-station" title="DAZN España [España]">
+                <picture><source srcset="https://img2.sport-tv-guide.live/images/tvm-station-dazn-espana-1686.png"></picture>
+              </span>
+              <span class="stg-station" title="DAZN Italia [Italia]">
+                <picture><source srcset="https://img2.sport-tv-guide.live/images/tvm-station-dazn-it-1458.png"></picture>
+              </span>
+              <span class="stg-station" title="..."></span>
+            </div>
+            <div id="pickEventStation" data-id="278412211930">DAZN Laliga [ES]</div>
+            <div id="pickEventStation" data-id="16863601311983">DAZN España [ES]</div>
+            <div id="pickEventStation" data-id="1458685484366">DAZN Italia [IT]</div>
+            <div id="pickEventStation" data-id="28612212100">Ziggo Sport [NL]</div>
+            <div id="pickEventStation" data-id="5551221205530">CANAL+ Sport [PL]</div>
+            <div id="pickEventStation" data-id="6571221200035">S Sport [TU]</div>
+            <div id="pickEventStation" data-id="159501010309">ESPN+ [US]</div>
+        """.trimIndent()
+
+        val parsed = LiveGuide.parseEventStations(eventHtml)
+        assertEquals(7, parsed.size)
+        val itStation = parsed.first { it.name == "DAZN Italia" }
+        assertEquals("1458", itStation.id)
+        assertEquals("17", itStation.countryId)
+        assertEquals("IT", itStation.countryTag)
+        assertEquals("10", parsed.first { it.name == "Ziggo Sport" }.countryId)
+        assertEquals("30", parsed.first { it.name == "CANAL+ Sport" }.countryId)
+        assertEquals("35", parsed.first { it.name == "S Sport" }.countryId)
+        assertEquals("1", parsed.first { it.name == "ESPN+" }.countryId)
+
+        val base = Match(
+            date = "21/12/2026",
+            time = "21:00",
+            competition = "La Liga EA Sports",
+            home = "Athletic Bilbao",
+            away = "Real Betis",
+            channels = listOf("DAZN España", "DAZN Laliga"),
+            channelIds = listOf("1686", "2784"),
+            eventUrl = "/es/event/en-vivo-futbol-la-liga-athletic-bilbao-real-betis/1655719",
+        )
+        val merged = LiveGuide.mergeEventStations(
+            base,
+            parsed,
+            idIndex = mapOf((Names.normalize("Ziggo Sport") to "10") to "286"),
+        )
+        // No duplica DAZN España ni DAZN Laliga, y añade Italia, Holanda (con su id #286), Polonia, Turquía y EE.UU.
+        assertEquals(7, merged.channels.size)
+        assertEquals("DAZN España", merged.channels[0])
+        assertEquals("1686", merged.channelIds[0])
+        val ziggoIdx = merged.channels.indexOf("Ziggo Sport [NL]")
+        assertTrue(ziggoIdx >= 2)
+        assertEquals("286", merged.channelIds[ziggoIdx])
+        assertTrue(merged.channels.contains("DAZN Italia [IT]"))
+        assertTrue(merged.channels.contains("CANAL+ Sport [PL]"))
+        assertTrue(merged.channels.contains("ESPN+ [US]"))
+    }
 }
