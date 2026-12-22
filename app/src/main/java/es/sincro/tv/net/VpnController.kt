@@ -96,6 +96,7 @@ class VpnController(private val ctx: Context) {
         }
 
         const val DEFAULT_MTU = 1280
+        const val DEFAULT_KEEPALIVE_SEC = 25
 
         /**
          * Garantiza MTU = 1280 en [Interface] si el fichero .conf no especifica uno,
@@ -111,8 +112,22 @@ class VpnController(private val ctx: Context) {
             return lines.joinToString("\n")
         }
 
+        /**
+         * Garantiza PersistentKeepalive = 25 en [Peer] si el .conf no incluye uno,
+         * evitando que el router NAT cierre el puerto UDP y provoque cortes de varios segundos.
+         */
+        fun ensureKeepalive(text: String, sec: Int = DEFAULT_KEEPALIVE_SEC): String {
+            if (Regex("(?im)^\\s*PersistentKeepalive\\s*=\\s*\\d+").containsMatchIn(text)) return text
+            val lines = text.lines().toMutableList()
+            val idx = lines.indexOfFirst { it.trim().equals("[Peer]", ignoreCase = true) }
+            if (idx >= 0) {
+                lines.add(idx + 1, "PersistentKeepalive = $sec")
+            }
+            return lines.joinToString("\n")
+        }
+
         fun buildConfig(text: String): Config =
-            Config.parse(ByteArrayInputStream(ensureMtu(fixAllowedIps(sanitize(text))).toByteArray()))
+            Config.parse(ByteArrayInputStream(ensureKeepalive(ensureMtu(fixAllowedIps(sanitize(text)))).toByteArray()))
 
         fun extractEndpointHost(text: String): String? {
             val m = Regex("(?im)^\\s*Endpoint\\s*=\\s*\\[?([^\\]:\\s]+)\\]?:\\d+").find(sanitize(text))

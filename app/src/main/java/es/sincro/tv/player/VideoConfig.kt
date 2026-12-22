@@ -51,7 +51,7 @@ object VideoConfig {
                 profile.bufferForPlaybackAfterRebufferMs,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(5_000, true)
+            .setBackBuffer(0, false)
             .build()
 
         // Nunca usar FLAG_ALLOW_NON_IDR_KEYFRAMES: en Fire TV Stick 4K 1ª gen (AFTMM / OMX.MTK.VIDEO.DECODER.AVC)

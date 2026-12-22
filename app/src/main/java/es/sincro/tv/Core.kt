@@ -39,9 +39,9 @@ enum class BufferProfile(
     val bufferForPlaybackMs: Int,
     val bufferForPlaybackAfterRebufferMs: Int,
 ) {
-    LOW("low", "Baja latencia (5 s)", 5_000, 15_000, 1_500, 2_500),
-    BALANCED("balanced", "Equilibrado (12 s)", 12_000, 30_000, 2_500, 4_000),
-    HIGH("high", "Anti-tirones (22 s)", 22_000, 50_000, 4_000, 6_000);
+    LOW("low", "Baja latencia (5 s)", 5_000, 15_000, 1_500, 1_500),
+    BALANCED("balanced", "Equilibrado (12 s)", 12_000, 30_000, 2_000, 2_000),
+    HIGH("high", "Anti-tirones (22 s)", 22_000, 50_000, 3_000, 3_000);
 
     companion object {
         fun fromId(id: String?): BufferProfile = values().firstOrNull { it.id == id } ?: BALANCED

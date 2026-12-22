@@ -104,6 +104,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private lateinit var btnChannels: Button
     private lateinit var btnAudioTrack: Button
     private lateinit var btnAudioMix: Button
+    private lateinit var btnCompressor: Button
     private lateinit var btnSync: Button
     private lateinit var btnStation: Button
     private lateinit var btnMore: Button
@@ -267,11 +268,16 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         btnChannels = button("📺 Canales", compact = true) { showChannelsQuickDialog() }
         btnAudioTrack = button("🗣 Pista TV", compact = true) { showAudioTrackDialog() }
         btnAudioMix = button("🔊 Audio", compact = true) { cycleAudio(); updateQuickBarLabels(); resetOverlayTimer(true) }
+        btnCompressor = button("🎚 Voz: OFF", compact = true) {
+            applyAudioCompressor(prefs.audioCompressor.next())
+            updateQuickBarLabels()
+            resetOverlayTimer(true)
+        }
         btnSync = button("🎯 Sincronizar", compact = true) { syncTapInternal(); updateQuickBarLabels(); resetOverlayTimer(true) }
         btnStation = button("📻 Emisora", compact = true) { showRadioStationDialog() }
         btnMore = button("⚙ Red / Más", compact = true) { closeQuickBar(); toggleDrawer() }
 
-        listOf(btnChannels, btnAudioTrack, btnAudioMix, btnSync, btnStation, btnMore).forEach { b ->
+        listOf(btnChannels, btnAudioTrack, btnAudioMix, btnCompressor, btnSync, btnStation, btnMore).forEach { b ->
             quickBar.addView(b.margins(r = dp(8)))
         }
         quickBarScroll = HorizontalScrollView(this).apply {
@@ -355,7 +361,6 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
     private fun startVideo() {
         watchdog.reset()
         sameUrlRecoveries = 0
-        thread(name = "iptv-cancel-prev") { runCatching { Net.iptvStreamClient().dispatcher.cancelAll() } }
         video?.release()
         audioTracks = emptyList()
         val player = VideoConfig.buildExoPlayer(
@@ -657,7 +662,6 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         current = 0; attempts = 0; sameUrlRecoveries = 0; wasReady = false; stallStartWallMs = 0L
         audioTracks = emptyList()
         errors.clear()
-        thread(name = "iptv-cancel-zap") { runCatching { Net.iptvStreamClient().dispatcher.cancelAll() } }
         video?.stop()
         load()
         showOverlay(interactive = false)
@@ -1300,6 +1304,7 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
             "🗣 Pista TV"
         }
         btnAudioMix.text = "🔊 ${prefs.audioMixMode.label}"
+        btnCompressor.text = "🎚 Voz: ${prefs.audioCompressor.shortLabel}"
         btnSync.text = if (syncStart != 0L) "🎯 ¡AHORA! (2º toque)" else "🎯 Sincronizar"
     }
 
@@ -1425,18 +1430,27 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         )
     }
 
-    override fun adjustDelay(deltaSec: Float) = runOnUiThread { changeDelay(deltaSec) }
-    override fun setDelayExact(sec: Float) = runOnUiThread { setDelayInternal(sec, "Retardo: ${fmtSec(sec)} s") }
-    override fun syncTap() = runOnUiThread { syncTapInternal() }
-    override fun setAudioMix(mode: AudioMixMode) = runOnUiThread {
+    private inline fun runIfAlive(crossinline block: () -> Unit) {
+        runOnUiThread {
+            if (!released && !finishingFast && !isFinishing && !isDestroyed) block()
+        }
+    }
+
+    override fun adjustDelay(deltaSec: Float) = runIfAlive { changeDelay(deltaSec) }
+    override fun setDelayExact(sec: Float) = runIfAlive { setDelayInternal(sec, "Retardo: ${fmtSec(sec)} s") }
+    override fun syncTap() = runIfAlive { syncTapInternal() }
+    override fun setAudioMix(mode: AudioMixMode) = runIfAlive {
         prefs.audioMixMode = mode
         applyAudioMix()
         showOverlay("Audio: ${mode.label}")
     }
-    override fun setAudioCompressor(mode: AudioCompressorMode) = runOnUiThread { applyAudioCompressor(mode) }
-    override fun selectChannel(index: Int) = runOnUiThread { switchToChannel(index) }
-    override fun selectAudioTrack(trackId: String) = runOnUiThread { applyAudioTrackSelection(trackId) }
-    override fun switchRadio(name: String, url: String) = runOnUiThread {
+    override fun setAudioCompressor(mode: AudioCompressorMode) = runIfAlive {
+        applyAudioCompressor(mode)
+        if (quickBarActive) updateQuickBarLabels()
+    }
+    override fun selectChannel(index: Int) = runIfAlive { switchToChannel(index) }
+    override fun selectAudioTrack(trackId: String) = runIfAlive { applyAudioTrackSelection(trackId) }
+    override fun switchRadio(name: String, url: String) = runIfAlive {
         prefs.radioName = name
         prefs.radioUrl = url
         if (prefs.audioMixMode == AudioMixMode.TV_ONLY) prefs.audioMixMode = AudioMixMode.RADIO_ONLY
@@ -1445,12 +1459,12 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         applyAudioMix()
         showOverlay("Emisora: $name", long = true)
     }
-    override fun setBufferProfile(profile: BufferProfile) = runOnUiThread {
+    override fun setBufferProfile(profile: BufferProfile) = runIfAlive {
         prefs.bufferProfile = profile
         showOverlay("Buffer cambiado a ${profile.label}. Recargando…", long = true)
         reloadVideoForNewNetwork()
     }
-    override fun toggleAfr() = runOnUiThread {
+    override fun toggleAfr() = runIfAlive {
         prefs.autoFrameRate = !prefs.autoFrameRate
         if (prefs.autoFrameRate && vidFps > 1f) {
             if (VideoConfig.applyAutoFrameRate(this, vidFps) != null) afrApplied = true
@@ -1460,12 +1474,11 @@ class PlayerActivity : Activity(), PlayerStateBus.Controller {
         }
         showOverlay("Auto Frame Rate: ${if (prefs.autoFrameRate) "activado" else "desactivado"}")
     }
-    override fun toggleStats() = runOnUiThread {
+    override fun toggleStats() = runIfAlive {
         prefs.showStats = !prefs.showStats
         statsView.visibility = if (prefs.showStats) View.VISIBLE else View.GONE
     }
-    override fun reloadVideoForNewNetwork() = runOnUiThread {
-        if (released || finishingFast) return@runOnUiThread
+    override fun reloadVideoForNewNetwork() = runIfAlive {
         wasReady = false
         attempts = 0
         current = 0

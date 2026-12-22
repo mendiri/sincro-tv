@@ -121,16 +121,19 @@ class ChannelPickerActivity : Activity() {
         job = scope.launch {
             val q = query.trim()
             if (q.isNotBlank()) delay(180)
+            val grpSnap = openGroup
+            val siteSnap = site
+            val siteNameSnap = siteName
             val rows = withContext(Dispatchers.IO) {
                 when {
                     q.isNotBlank() -> app.playlist.search(q, 300).map { Row.Chan(it) }
-                    openGroup != null -> app.playlist.channelsInGroup(openGroup!!).map { Row.Chan(it) }
-                    site != null -> {
+                    grpSnap != null -> app.playlist.channelsInGroup(grpSnap).map { Row.Chan(it) }
+                    siteSnap != null && siteNameSnap != null -> {
                         if (ranked == null) {
                             withContext(Dispatchers.Main) { info.text = "Buscando los canales más parecidos…" }
-                            val country = Stations.countryIndex(filesDir)[site!!] ?: Countries.ofStationName(siteName!!)
-                            val query = siteName!!.replace(Regex("""\s*\[[^\]]+\]\s*$"""), "").trim()
-                            ranked = app.playlist.index().rank(query, countryId = country).map { it.first }
+                            val country = Stations.countryIndex(filesDir)[siteSnap] ?: Countries.ofStationName(siteNameSnap)
+                            val cleanQuery = siteNameSnap.replace(Regex("""\s*\[[^\]]+\]\s*$"""), "").trim()
+                            ranked = app.playlist.index().rank(cleanQuery, countryId = country).map { it.first }
                         }
                         ranked.orEmpty().map { Row.Chan(it) } + Row.Action("Ver todas las categorías…") {
                             site = null

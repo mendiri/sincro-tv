@@ -102,9 +102,10 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
         val fileAgeMs = if (hasLocalFile) System.currentTimeMillis() - file.lastModified() else Long.MAX_VALUE
         val dbCount = db?.channelCount() ?: 0
         val dbUpdated = db?.getMeta("updated_at")?.toLongOrNull() ?: 0L
-        val dbVersion = db?.getMeta("app_version")?.toIntOrNull() ?: -1
+        val dbIdxVer = db?.getMeta("db_index_version")?.toIntOrNull()
+            ?: if (dbCount > 0 && (db?.getMeta("app_version")?.toIntOrNull() ?: -1) > 0) DB_INDEX_VERSION else -1
 
-        // Si ya tenemos el playlist.m3u reciente (<12 h) de la misma URL (p. ej. al actualizar de v1.26), no lo volvemos a bajar!
+        // Si ya tenemos el playlist.m3u reciente (<12 h) de la misma URL, no lo volvemos a bajar
         val dbFresh = db != null && dbCount > 0 && sameUrl && (System.currentTimeMillis() - dbUpdated < 12 * 3600_000L)
         val fileFresh = hasLocalFile && sameUrl && fileAgeMs < 12 * 3600_000L
         val needDownload = force || !(dbFresh || fileFresh)
@@ -124,7 +125,7 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
         }
 
         if (db != null) {
-            val needImport = downloaded || dbCount == 0 || dbVersion != version
+            val needImport = downloaded || dbCount == 0 || dbIdxVer != DB_INDEX_VERSION
             if (needImport && file.exists()) {
                 onProgress?.invoke("Leyendo lista IPTV…")
                 val list = file.bufferedReader().use { parse(it) }
@@ -134,10 +135,14 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
                 }
                 db.setMeta("url", url)
                 db.setMeta("app_version", version.toString())
+                db.setMeta("db_index_version", DB_INDEX_VERSION.toString())
                 db.setMeta("updated_at", System.currentTimeMillis().toString())
                 cachedCount = list.size
                 idxRef = null
             } else {
+                if (dbCount > 0 && db.getMeta("db_index_version") == null) {
+                    db.setMeta("db_index_version", DB_INDEX_VERSION.toString())
+                }
                 cachedCount = dbCount
             }
             return
@@ -324,6 +329,7 @@ class Playlist(private val dir: File, private val db: SincroDb? = null, private 
 
     companion object {
         private const val CACHE_FORMAT = 2
+        private const val DB_INDEX_VERSION = 2
         private val GROUP = Regex("group-title=\"([^\"]*)\"")
         private val TVG_NAME = Regex("tvg-name=\"([^\"]*)\"")
 

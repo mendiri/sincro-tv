@@ -245,4 +245,20 @@ class NetAndVpnTest {
         assertEquals(7_000, client.connectTimeoutMillis)
         assertEquals(15_000, client.readTimeoutMillis)
     }
+
+    @Test
+    fun wireguardEnsureKeepaliveInsertaYRespetaExistente() {
+        val noKa = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            Endpoint = 1.2.3.4:51820
+        """.trimIndent()
+        val withKa = VpnController.ensureKeepalive(noKa)
+        assertTrue(withKa.contains("PersistentKeepalive = 25"))
+
+        val customKa = noKa + "\nPersistentKeepalive = 15"
+        assertEquals(customKa, VpnController.ensureKeepalive(customKa))
+    }
 }

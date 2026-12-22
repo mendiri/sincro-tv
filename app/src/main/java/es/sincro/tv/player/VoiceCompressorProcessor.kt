@@ -68,6 +68,7 @@ class VoiceCompressorProcessor(
         if (n <= 0) return
         val activeMode = mode
         if (activeMode == AudioCompressorMode.OFF) {
+            if (currentGain != 1f || peakEnv != 0f || rmsEnv != 0f) resetState()
             replaceOutputBuffer(n).put(inputBuffer).flip()
             return
         }
